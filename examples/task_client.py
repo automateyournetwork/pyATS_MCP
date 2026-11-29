@@ -7,6 +7,7 @@ python examples/task_client.py http://localhost:8080/mcp pyats_run_show_command 
 import argparse
 import asyncio
 import json
+import os
 
 import httpx2
 
@@ -43,8 +44,9 @@ async def request(client, url, method, params):
     return body["result"]
 
 
-async def main(url, tool, arguments):
-    async with httpx2.AsyncClient(timeout=30) as client:
+async def main(url, tool, arguments, token=None):
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    async with httpx2.AsyncClient(timeout=30, headers=headers) as client:
         result = await request(client, url, "tools/call", {"name": tool, "arguments": arguments})
         if result.get("resultType") != "task":
             print(json.dumps(result, indent=2))
@@ -63,5 +65,9 @@ if __name__ == "__main__":
     parser.add_argument("url")
     parser.add_argument("tool")
     parser.add_argument("arguments", type=json.loads)
+    parser.add_argument("--auth", action="store_true", help="Send PYATS_MCP_HTTP_TOKEN to this URL")
     args = parser.parse_args()
-    asyncio.run(main(args.url, args.tool, args.arguments))
+    token = os.getenv("PYATS_MCP_HTTP_TOKEN") if args.auth else None
+    if args.auth and not token:
+        parser.error("--auth requires PYATS_MCP_HTTP_TOKEN in the client environment")
+    asyncio.run(main(args.url, args.tool, args.arguments, token))

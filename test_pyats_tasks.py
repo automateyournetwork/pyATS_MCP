@@ -2,9 +2,12 @@
 
 import asyncio
 import json
+import runpy
 import threading
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import httpx2
 import pytest
@@ -303,6 +306,80 @@ async def test_actual_pyats_server_registration(tmp_path, monkeypatch):
             task_id = (await call(client))["result"]["taskId"]
             done = await terminal(client, task_id)
             assert "mock SSH output" in done["result"]["content"][0]["text"]
+
+
+@pytest.fixture
+def start_http(tmp_path, monkeypatch):
+    """Exercise the script entry point with an empty testbed and capture the SDK listener."""
+    monkeypatch.setattr("dotenv.load_dotenv", lambda: None)
+    monkeypatch.setenv("PYATS_MCP_DYNAMIC_ONLY", "1")
+    monkeypatch.setenv("PYATS_TESTBED_PATH", "")
+    monkeypatch.setenv("PYATS_MCP_ARTIFACTS_DIR", str(tmp_path))
+    monkeypatch.setenv("PYATS_MCP_TASK_DB", str(tmp_path / "tasks.sqlite3"))
+    for key in ("HTTP_HOST", "HTTP_PORT", "HTTP_TOKEN", "TRANSPORT_MODE"):
+        monkeypatch.delenv(f"PYATS_MCP_{key}", raising=False)
+
+    def start():
+        script = Path(__file__).with_name("pyats_mcp_server.py")
+        with patch.object(MCPServer, "run", autospec=True) as run:
+            runpy.run_path(str(script), run_name="__main__")
+        (server,), options = run.call_args
+        assert options.pop("transport") == "streamable-http"
+        assert options.pop("port") == 8080
+        return options["host"], server.streamable_http_app(**options)
+
+    return start
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.0.2.1", "mcp.example", ""])
+def test_remote_bind_requires_token(start_http, monkeypatch, host):
+    monkeypatch.setenv("PYATS_MCP_HTTP_HOST", host)
+    with pytest.raises(SystemExit, match="PYATS_MCP_HTTP_TOKEN"):
+        start_http()
+
+
+@pytest.mark.parametrize("token", ["   ", "two words", "bad\nvalue"])
+def test_invalid_configured_token_fails_startup(start_http, monkeypatch, token):
+    monkeypatch.setenv("PYATS_MCP_HTTP_TOKEN", token)
+    with pytest.raises(SystemExit, match="PYATS_MCP_HTTP_TOKEN"):
+        start_http()
+
+
+@pytest.mark.parametrize("host", [None, "localhost", "::1"])
+async def test_local_bind_without_token(start_http, monkeypatch, host):
+    if host:
+        monkeypatch.setenv("PYATS_MCP_HTTP_HOST", host)
+    bind_host, app = start_http()
+    assert bind_host == ("::1" if host == "::1" else "127.0.0.1")
+    async with app.router.lifespan_context(app):
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://localhost:8080"
+        ) as client:
+            assert (await rpc(client, "tools/list"))["result"]["tools"]
+
+
+@pytest.mark.parametrize("mode", ["stateful", "stateless"])
+@pytest.mark.parametrize("host", ["0.0.0.0", "127.0.0.1"])
+async def test_configured_token_guards_every_mcp_request(start_http, monkeypatch, mode, host):
+    monkeypatch.setenv("PYATS_MCP_TRANSPORT_MODE", mode)
+    monkeypatch.setenv("PYATS_MCP_HTTP_HOST", host)
+    monkeypatch.setenv("PYATS_MCP_HTTP_TOKEN", "test-secret")
+    bind_host, app = start_http()
+    assert bind_host == host
+    async with app.router.lifespan_context(app):
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://localhost:8080"
+        ) as client:
+            client.headers["Authorization"] = "Bearer test-secret"
+            assert (await rpc(client, "tools/list"))["result"]["tools"]
+            del client.headers["Authorization"]
+            for method in ("GET", "POST", "DELETE"):
+                response = await client.request(method, "/mcp")
+                assert response.status_code == 401
+                assert response.headers["WWW-Authenticate"].startswith("Bearer ")
+            for auth in ("Bearer wrong", "Basic test-secret", "Bearer"):
+                response = await client.post("/mcp", headers={"Authorization": auth})
+                assert response.status_code == 401
 
 
 async def test_legacy_handshake_client_still_gets_regular_results(tmp_path):

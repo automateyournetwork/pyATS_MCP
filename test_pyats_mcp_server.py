@@ -68,7 +68,10 @@ _make_stub_modules()
 
 # Patch out the startup guard (TESTBED_PATH validation) before importing
 os.environ.setdefault("PYATS_TESTBED_PATH", "/fake/testbed.yaml")
-with patch("os.path.exists", return_value=True):
+with (
+    patch.dict(os.environ, {"PYATS_MCP_HTTP_HOST": "127.0.0.1", "PYATS_MCP_HTTP_TOKEN": ""}),
+    patch("os.path.exists", return_value=True),
+):
     import pyats_mcp_server as srv
 
 

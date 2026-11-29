@@ -59,7 +59,8 @@ COPY pyats_mcp_server.py pyats_tasks.py pyats_testbed_builder.py .
 # Optional: If you have other files needed by the script (e.g., commands.json), copy them too
 # COPY commands.json .
 
-# Streamable HTTP — override PYATS_MCP_HTTP_PORT to change this
+# Listen on the container interface. Supply PYATS_MCP_HTTP_TOKEN at runtime.
+ENV PYATS_MCP_HTTP_HOST=0.0.0.0
 EXPOSE 8080
 
 # Define the entrypoint to run your server script
