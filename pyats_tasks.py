@@ -79,8 +79,7 @@ def _now() -> str:
 def _owner() -> str:
     token = get_access_token()
     if token is None:
-        # This server is unauthenticated by default. The random task ID is a
-        # bearer credential; never publish it or expose a task enumeration API.
+        # In token-free loopback mode, the random task ID is a bearer credential.
         return "anonymous"
     return hashlib.sha256(json.dumps(principal_components(token)).encode()).hexdigest()
 

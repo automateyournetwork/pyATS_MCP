@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import string
 import subprocess
@@ -46,6 +47,8 @@ import yaml
 from dotenv import load_dotenv
 from genie.libs.parser.utils import get_parser
 from genie.utils.diff import Diff
+from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pyats.async_ import pcall
@@ -68,6 +71,20 @@ logger = logging.getLogger("PyatsMCPServer")
 # Environment configuration
 # ---------------------------------------------------------------------------
 load_dotenv()
+
+_HTTP_HOST = os.getenv("PYATS_MCP_HTTP_HOST", "127.0.0.1")
+if _HTTP_HOST.lower() == "localhost":
+    # Bind the literal loopback address even if local name resolution is misconfigured.
+    _HTTP_HOST = "127.0.0.1"
+_HTTP_TOKEN = os.getenv("PYATS_MCP_HTTP_TOKEN", "")
+# These are the loopback binds covered by the SDK's automatic Host/Origin checks.
+if not _HTTP_TOKEN and _HTTP_HOST not in ("127.0.0.1", "::1"):
+    raise SystemExit(
+        "Set PYATS_MCP_HTTP_TOKEN before binding to this host, or set "
+        "PYATS_MCP_HTTP_HOST to 127.0.0.1 or ::1 for local access."
+    )
+if _HTTP_TOKEN and not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", _HTTP_TOKEN):
+    raise SystemExit("PYATS_MCP_HTTP_TOKEN must be a valid bearer token without whitespace.")
 
 TESTBED_PATH: str = os.getenv("PYATS_TESTBED_PATH", "")
 # A static testbed file is the default; PYATS_MCP_DYNAMIC_ONLY=1 lets the
@@ -1048,6 +1065,13 @@ def _run_test_script(script_content: str, timeout_s: int = 300) -> Dict[str, Any
 # ---------------------------------------------------------------------------
 # MCP server instance
 # ---------------------------------------------------------------------------
+class _SharedTokenVerifier:
+    async def verify_token(self, token: str) -> AccessToken | None:
+        if token.isascii() and secrets.compare_digest(token, _HTTP_TOKEN):
+            return AccessToken(token=token, client_id="pyats-mcp-shared", scopes=[])
+        return None
+
+
 task_runtime = PyatsTasks(
     Path(os.getenv("PYATS_MCP_TASK_DB", str(ARTIFACTS_DIR / "tasks.sqlite3"))),
     device_names=lambda: list(_load_testbed().devices),
@@ -1059,6 +1083,14 @@ mcp = MCPServer(
     "pyATS Network Automation Server",
     extensions=[task_runtime],
     lifespan=task_runtime.lifespan,
+    # The SDK requires an issuer URL. A pre-shared token has no OAuth endpoints
+    # to advertise, so leave resource metadata disabled.
+    auth=(
+        AuthSettings(issuer_url="http://localhost", resource_server_url=None)
+        if _HTTP_TOKEN
+        else None
+    ),
+    token_verifier=_SharedTokenVerifier() if _HTTP_TOKEN else None,
 )
 
 
@@ -3731,7 +3763,6 @@ if _TRANSPORT_MODE not in ("stateful", "stateless"):
     logger.warning("Invalid PYATS_MCP_TRANSPORT_MODE=%r; defaulting to 'stateful'", _TRANSPORT_MODE)
     _TRANSPORT_MODE = "stateful"
 
-_HTTP_HOST: str = os.getenv("PYATS_MCP_HTTP_HOST", "0.0.0.0")
 _HTTP_PORT: int = _parse_int_env("PYATS_MCP_HTTP_PORT", 8080)
 
 if __name__ == "__main__":

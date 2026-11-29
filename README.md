@@ -45,11 +45,11 @@ pip install -r requirements.txt
 cp .env.example .env
 # Edit .env — see Configuration below
 
-# 3. Run — starts a Streamable HTTP server on 0.0.0.0:8080 by default
+# 3. Run locally on 127.0.0.1:8080
 python3 pyats_mcp_server.py
 ```
 
-The MCP endpoint is then reachable at `http://<host>:<port>/mcp`.
+The local MCP endpoint is `http://127.0.0.1:8080/mcp`. For remote access, configure a bearer token and HTTPS as described under [Security](#security).
 
 ### With [uv](https://docs.astral.sh/uv/)
 
@@ -59,7 +59,7 @@ cd pyATS_MCP
 cp .env.example .env   # edit — see Configuration below
 
 uv sync                              # creates .venv and installs dependencies
-uv run python pyats_mcp_server.py    # serves http://<host>:<port>/mcp
+uv run python pyats_mcp_server.py    # serves http://127.0.0.1:8080/mcp
 ```
 
 Requires Python 3.10+ (3.12 or older is the safest fit for `pyats[full]`). For development, add the dev extras with `uv sync --extra dev` and run `uv run pytest`.
@@ -88,8 +88,9 @@ PYATS_MCP_OP_LOG_MAX=500          # max entries in the in-memory operation log
 
 # Transport (Streamable HTTP only — STDIO is not supported)
 PYATS_MCP_TRANSPORT_MODE=stateful # stateful (default) | stateless
-PYATS_MCP_HTTP_HOST=0.0.0.0
+# PYATS_MCP_HTTP_HOST=127.0.0.1   # native default
 PYATS_MCP_HTTP_PORT=8080
+# PYATS_MCP_HTTP_TOKEN=           # required for remote access and Docker
 
 # Optional — only needed for pyats_xpresso_request
 XPRESSO_URL=
@@ -180,31 +181,34 @@ devices:
 docker build -t pyats-mcp-server .
 ```
 
-### Run (pass .env directly)
+### Run
+
+Set `PYATS_MCP_HTTP_TOKEN` in your private `.env` and leave `PYATS_MCP_HTTP_HOST` unset in that file. The image sets the bind address to `0.0.0.0` inside the container, so it requires the token even when Docker publishes the port only on the host's loopback interface.
 
 ```bash
-docker run -p 8080:8080 --rm \
+docker run -p 127.0.0.1:8080:8080 --rm \
   --env-file /absolute/path/to/.env \
+  -e PYATS_TESTBED_PATH=/app/testbed.yaml \
   -v /absolute/path/to/testbed.yaml:/app/testbed.yaml \
   pyats-mcp-server
 ```
 
-Either way, the server is a long-running process you start once and point clients at — it isn't something an agent spawns per session. See below for exactly how each client connects to it.
+Connect to `http://127.0.0.1:8080/mcp` and send the configured bearer token.
 
 ---
 
 ## Connect Your Agent
 
-The server exposes one thing: an MCP endpoint at `http://<host>:<port>/mcp` (Streamable HTTP). Every client below just needs that URL — no `command`/`args`, no local process for the client to manage.
+The examples below use a local Streamable HTTP endpoint. For Docker or any server with a token configured, send `Authorization: Bearer <token>` on every request. For a remote server, use its HTTPS URL.
 
 ### Claude Code
 
 ```bash
 claude mcp add --transport http pyats http://localhost:8080/mcp
 
-# Behind auth (e.g. a reverse proxy in front of the server)
+# With the server token exported in your shell (user-local client configuration)
 claude mcp add --transport http pyats http://localhost:8080/mcp \
-  --header "Authorization: Bearer your-token"
+  --header "Authorization: Bearer ${PYATS_MCP_HTTP_TOKEN:?export the server token}"
 ```
 
 Or drop it straight into `.mcp.json` (project-scoped, committed to the repo) or `~/.claude.json` (user-scoped):
@@ -233,6 +237,9 @@ Add a `.vscode/mcp.json` in the workspace (or run **MCP: Add Server** from the C
 
 ```bash
 codex mcp add pyats --url http://localhost:8080/mcp
+
+# With the server token exported in the Codex client's environment
+codex mcp add pyats --url http://localhost:8080/mcp --bearer-token-env-var PYATS_MCP_HTTP_TOKEN
 ```
 
 Or in `~/.codex/config.toml`:
@@ -262,15 +269,20 @@ To point Desktop at a server running on your own machine anyway, bridge it throu
 ### Raw Python (LangGraph, custom agents, anything else)
 
 ```python
-from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+import os
+
+import httpx2
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
 
 async def main():
-    async with streamablehttp_client("http://localhost:8080/mcp") as (read, write, _session_id):
-        async with ClientSession(read, write) as session:
-            await session.initialize()
-            tools = await session.list_tools()
-            result = await session.call_tool(
+    url = "http://127.0.0.1:8080/mcp"
+    token = os.getenv("PYATS_MCP_HTTP_TOKEN")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    async with httpx2.AsyncClient(headers=headers) as http:
+        async with Client(streamable_http_client(url, http_client=http)) as client:
+            tools = await client.list_tools()
+            result = await client.call_tool(
                 "pyats_run_show_command",
                 arguments={"device_name": "CORE1", "command": "show version"},
             )
@@ -321,6 +333,8 @@ python examples/task_client.py http://localhost:8080/mcp pyats_run_show_command 
   '{"device_name":"router-1","command":"show version"}'
 ```
 
+For authenticated servers, export `PYATS_MCP_HTTP_TOKEN` in the client shell and add `--auth` to the command.
+
 `tasks/cancel` acknowledges cancellation intent. Queued work is cancelled before
 execution. Once a tool starts, it finishes and retains its result: cancelling an
 await cannot safely stop an SSH command, reverse a configuration change, or kill
@@ -358,8 +372,10 @@ replica. This implementation is not a distributed task queue.
 
 The database contains tool results, potentially including configurations, and is
 created with owner-only permissions. Authenticated tasks are bound to the verified
-client/issuer/subject identity. With this project's default unauthenticated server,
-the unguessable task ID acts as a bearer credential; protect it and the database.
+client/issuer/subject identity. Clients using the shared token have the same identity.
+On a token-free loopback server, possession of a task ID grants access to that task.
+Retrieve outstanding results before enabling a token on an existing server, since those
+tasks belong to the anonymous identity. Keep task IDs and the database private.
 
 ## What To Ask It
 
@@ -514,6 +530,12 @@ previews. `merge_with="static"` adds the static testbed's devices to a dynamic o
 
 ## Security
 
+Anyone with access to the tools can use the testbed's credentials to read device output, run Linux commands, and change router or switch configurations. Keep the endpoint off untrusted networks and give the token only to operators who should have that access.
+
+The native server binds to `127.0.0.1:8080` by default. Token-free access is available on `127.0.0.1`, `::1`, or `localhost`. For any other bind address, including `0.0.0.0`, startup requires `PYATS_MCP_HTTP_TOKEN`. Setting it on loopback also enables authentication. This applies to existing deployments with an explicit bind address when they upgrade.
+
+Generate a private token with `python -c "import secrets; print(secrets.token_urlsafe(32))"` and store it in the server's environment or private `.env`. Configure the client with the same token. For remote access, terminate HTTPS at a reverse proxy, forward the Authorization header, and restrict the backend port to that proxy. Set the token even when the proxy connects to a loopback backend. To rotate the token, replace it, restart the server, and update clients.
+
 - Show commands are validated — pipes, redirects, and dangerous keywords are blocked.
 - Config changes are checked for `reload`, `erase`, `write erase`, `delete`, `format` — the same check runs inside `pyats_clean_device`, `pyats_run_blitz`, and `pyats_run_robot`.
 - Dynamic test scripts run in a restricted sandbox (banned imports: `os`, `sys`, `subprocess`, etc.).
@@ -521,6 +543,8 @@ previews. `merge_with="static"` adds the static testbed's devices to a dynamic o
 - Every process-global cache (connection cache, testbed cache, config/learn snapshots, operation log) is protected by a lock, so concurrent HTTP clients can't corrupt shared state.
 - All credentials come from `.env` — never stored in the testbed file or source code.
 - Dynamic testbeds hold only `%ENV{}` credential references; the generic `rest` source can only call allow-listed hosts, `file` only allow-listed directories, and pagination never follows a `next` link to another host.
+
+**Security credit.** [Dmitry Sergeev](https://github.com/SergeevDmitry) discovered and reported the unauthenticated HTTP listener using [mcp-scanner](https://github.com/devlab-group/mcp-scanner).
 
 ---
 
