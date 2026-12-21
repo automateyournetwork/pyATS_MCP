@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import inspect
 import json
 import logging
 import os
@@ -36,9 +37,10 @@ import sys
 import textwrap
 import threading
 import time
+import typing
 import zipfile
 from difflib import SequenceMatcher
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -50,12 +52,12 @@ from genie.utils.diff import Diff
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pyats.async_ import pcall
 from pyats.topology import loader
 
 import pyats_testbed_builder as tbb
-from pyats_tasks import PyatsTasks
+from pyats_tasks import Collection, CollectionRefused, PyatsTasks, active_read
 
 # ---------------------------------------------------------------------------
 # Logging — written to stderr so STDIO transport is not polluted
@@ -169,6 +171,9 @@ _learn_snapshots: Dict[str, Dict[str, Any]] = {}
 # otherwise concurrent device fan-out would be serialized server-wide,
 # defeating the point of the thread pool.
 # ---------------------------------------------------------------------------
+collection = Collection(os.environ)
+if collection.ttl and not _HTTP_TOKEN:
+    raise ValueError("connection reuse requires an isolated authenticated server")
 _STATE_LOCK = threading.Lock()
 _INVENTORY_LOCK = threading.RLock()
 _SELECTIVE = os.getenv("PYATS_MCP_TESTBED_LAZY", "0") == "1"
@@ -274,7 +279,7 @@ def _load_testbed():
         if not TESTBED_PATH:
             raise RuntimeError("No active testbed. Build and activate an inventory first.")
         now = time.monotonic()
-        if _SELECTIVE or _CHANGE_RELOAD:
+        if _SELECTIVE or _CHANGE_RELOAD or collection.ttl:
             try:
                 candidate, identity = tbb.static_candidate(
                     Path(TESTBED_PATH), loader.load, selective=_SELECTIVE, previous=_testbed_cache
@@ -337,33 +342,7 @@ def _get_testbed_connection_args(device) -> Dict[str, Any]:
     return args
 
 
-def _evict_expired_connections(device_name: Optional[str] = None) -> None:
-    """Disconnect and evict cache entries whose TTL has elapsed."""
-    if _CONN_CACHE_TTL <= 0:
-        return
-    now = time.time()
-    # Snapshot-and-pop under the lock so a concurrent _get_device() call for
-    # the same device never observes a half-evicted entry; the actual
-    # dev.disconnect() I/O then happens outside the lock.
-    with _STATE_LOCK:
-        expired = [
-            k
-            for k, v in _conn_cache.items()
-            if (device_name is None or k == device_name)
-            and (now - float(v.get("last_used", 0))) > _CONN_CACHE_TTL
-        ]
-        expired_entries = [(k, _conn_cache.pop(k, None)) for k in expired]
-    for name, entry in expired_entries:
-        dev = (entry or {}).get("device")
-        try:
-            if dev and getattr(dev, "is_connected", lambda: False)():
-                logger.info("Connection cache TTL expired — disconnecting %s", name)
-                dev.disconnect()
-        except Exception as e:
-            logger.warning("Error disconnecting expired connection for %s: %s", name, e)
-
-
-def _get_device(device_name: str):
+def _get_device(device_name: str, *, testbed=None, connection_args=None):
     """
     Return a connected pyATS device object for *device_name*.
 
@@ -379,7 +358,7 @@ def _get_device(device_name: str):
     and PYATS_MCP_MIT="" in your environment to disable MCP defaults for
     those parameters.
     """
-    tb = _load_testbed()
+    tb = _load_testbed() if testbed is None else testbed
     device = tb.devices.get(device_name)
     if not device:
         raise ValueError(
@@ -387,13 +366,14 @@ def _get_device(device_name: str):
             "Use pyats_list_devices or pyats_search_devices to find valid names."
         )
 
-    if _CONN_CACHE_TTL > 0:
-        _evict_expired_connections(device_name)
-        with _STATE_LOCK:
-            cached = _conn_cache.get(device_name, {}).get("device")
-            if cached and getattr(cached, "is_connected", lambda: False)():
-                _conn_cache[device_name]["last_used"] = time.time()
-                return cached
+    lease = active_read.get()
+    if lease is not None:
+        if lease.name != device_name or device.name != device_name:
+            raise CollectionRefused("canonical_device_required")
+        if lease.checkout(tb, device):
+            return device
+    elif collection.enabled:
+        raise CollectionRefused("bounded_collection_required")
 
     if not device.is_connected():
         logger.info("Connecting to %s …", device_name)
@@ -411,36 +391,35 @@ def _get_device(device_name: str):
             connect_args["mit"] = _DEFAULT_MIT
 
         # Merge in testbed-defined arguments (these take precedence)
-        testbed_args = _get_testbed_connection_args(device)
+        testbed_args = (
+            _get_testbed_connection_args(device) if connection_args is None else connection_args
+        )
         if testbed_args:
-            logger.debug("Merging testbed connection args for %s: %s", device_name, testbed_args)
             connect_args.update(testbed_args)
-
-        logger.debug("Final connection args for %s: %s", device_name, connect_args)
+        if lease:
+            # Connection setup must not inject additional CLI. Do not retry or
+            # discover extra state during a scoped read.
+            lease.check()
+            connect_args.update(
+                init_exec_commands=[],
+                init_config_commands=[],
+                reconnect=False,
+                learn_hostname=False,
+                log_stdout=False,
+            )
         device.connect(**connect_args)
         logger.info("Connected to %s", device_name)
-
-    if _CONN_CACHE_TTL > 0:
-        with _STATE_LOCK:
-            _conn_cache[device_name] = {"device": device, "last_used": time.time()}
 
     return device
 
 
 def _disconnect_device(device, force: bool = False) -> None:
-    """
-    Disconnect *device* unless connection caching is active (and force=False).
-
-    When the connection cache is enabled, we just refresh the last-used
-    timestamp instead of tearing down the session.
-    """
+    """Leased devices are finalized by the worker, even after a caller timeout."""
     if not device:
         return
-    if _CONN_CACHE_TTL > 0 and not force:
-        with _STATE_LOCK:
-            entry = _conn_cache.get(getattr(device, "name", ""))
-            if entry is not None:
-                entry["last_used"] = time.time()
+    lease = active_read.get()
+    if lease and lease.device is device:
+        lease.failed |= force
         return
     if getattr(device, "is_connected", lambda: False)():
         try:
@@ -469,7 +448,9 @@ def validate_show_command(command: str) -> Optional[str]:
     - Dangerous keywords (reload, erase, write, …)
     """
     cmd = (command or "").strip()
-    if not cmd.lower().startswith("show"):
+    if not re.match(r"^show(?:\s|$)", cmd, re.IGNORECASE) or re.search(
+        r"[\r\n;\x00]", command or ""
+    ):
         return f"'{command}' is not a show command."
     if any(ch in cmd for ch in _SHOW_BLOCK_CHARS):
         return f"'{command}' contains a disallowed pipe or redirect character."
@@ -546,14 +527,72 @@ def _config_guardrails(config_lines: List[str]) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
+def _read_cli(device, command, **kwargs):
+    lease = active_read.get()
+    if lease:
+        lease.charge()
+    try:
+        value = device.execute(command, **kwargs)
+    except Exception:
+        if lease:
+            lease.failed = True
+        raise
+    if lease:
+        lease.check()
+    return value
+
+
+def _enable(device):
+    lease = active_read.get()
+    if lease:
+        lease.charge(init=True)
+    device.enable()
+
+
+def _parse_capture(device, command, raw, *, allow_extra=True):
+    lease = active_read.get()
+    if not lease and allow_extra:
+        return device.parse(command, output=raw)
+    # Bound parser callbacks to the same worker. Avoid temporarily replacing a
+    # pyATS connection's service in another device's process or task.
+    original = device.execute
+
+    def guarded(cmd, *args, **kwargs):
+        if lease:
+            lease.check()
+        if cmd == command:
+            return raw
+        if not allow_extra or not lease or not isinstance(cmd, str) or validate_show_command(cmd):
+            raise CollectionRefused("parser_read_refused")
+        lease.charge()
+        try:
+            return original(cmd, *args, **kwargs)
+        except Exception:
+            lease.failed = True
+            raise
+
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        for owner in (device, getattr(device, "cli", None)):
+            if owner is None or not callable(getattr(owner, "execute", None)):
+                continue
+            previous = owner.execute
+            setattr(owner, "execute", guarded)
+            stack.callback(setattr, owner, "execute", previous)
+            if owner.execute is not guarded:
+                raise CollectionRefused("parser_guard_unavailable")
+        return device.parse(command, output=raw)
+
+
 def _read_once(device, command: str, *, parse=True) -> Dict[str, Any]:
     """Capture exactly once. Genie may issue a new read for falsey output."""
-    raw = device.execute(command)
+    raw = _read_cli(device, command)
     if not isinstance(raw, str) or not raw.strip():
         reason = "EmptyOutput" if not raw else "NonTextOutput"
     elif parse:
         try:
-            return {"parsed": True, "output": device.parse(command, output=raw)}
+            return {"parsed": True, "output": _parse_capture(device, command, raw)}
         except Exception as exc:
             # Genie exception messages can contain full device responses.
             reason = type(exc).__name__[:80]
@@ -648,8 +687,8 @@ def _execute_get_running_config_str(device_name: str) -> str:
     device = None
     try:
         device = _get_device(device_name)
-        device.enable()
-        return clean_output(device.execute("show running-config"))
+        _enable(device)
+        return clean_output(_read_cli(device, "show running-config"))
     finally:
         _disconnect_device(device)
 
@@ -872,12 +911,34 @@ async def _run_in_executor(fn, *args) -> Any:
     return await loop.run_in_executor(None, partial(fn, *args))
 
 
+async def _reads(fn, names, *args, minimum=1):
+    if not collection.enabled:
+        return list(await asyncio.gather(*(_run_in_executor(fn, n, *args) for n in names)))
+    return await collection.batch(fn, names, *args, minimum=minimum)
+
+
+def _refusal(tool, exc):
+    result = collection.annotate({"status": "error", "error": str(exc)})
+    _log_op(tool, None, json.dumps(result.get("budget", {})), "error", str(exc))
+    return result
+
+
+async def _read(fn, name, *args, minimum=1):
+    if not collection.enabled:
+        return await _run_in_executor(fn, name, *args)
+    try:
+        values = await _reads(fn, [name], *args, minimum=minimum)
+        return collection.annotate(values[0])
+    except CollectionRefused as exc:
+        return _refusal(fn.__name__, exc)
+
+
 async def run_show_command_async(device_name: str, command: str) -> Dict[str, Any]:
     """Validate and execute a show command asynchronously."""
     err = validate_show_command(command)
     if err:
         return {"status": "error", "device": device_name, "command": command, "error": err}
-    return await _run_in_executor(_execute_show_command, device_name, command)
+    return await _read(_execute_show_command, device_name, command)
 
 
 async def apply_device_configuration_async(
@@ -1096,6 +1157,7 @@ class _SharedTokenVerifier:
 task_runtime = PyatsTasks(
     Path(os.getenv("PYATS_MCP_TASK_DB", str(ARTIFACTS_DIR / "tasks.sqlite3"))),
     device_names=lambda: list(_load_testbed().devices),
+    collection=collection,
     workers=_parse_int_env("PYATS_MCP_TASK_WORKERS", 4),
     max_tasks=_parse_int_env("PYATS_MCP_TASK_MAX", 1000),
     retention=_parse_int_env("PYATS_MCP_TASK_RETENTION", 86400),
@@ -1115,12 +1177,107 @@ mcp = MCPServer(
 )
 
 
+# Set at launch, never selected by a tool argument. Unsupported execution
+# paths (including forking pcall, writes and arbitrary jobs) cannot skip a cap.
+_READ_TOOLS = frozenset(
+    {
+        "pyats_run_show_command",
+        "pyats_run_show_command_multi",
+        "pyats_show_running_config",
+        "pyats_device_health",
+        "pyats_get_neighbors",
+        "pyats_ping_from_network_device",
+        "pyats_find_interface_by_ip",
+        "pyats_show_logging",
+        "pyats_disconnect_all",
+        "pyats_list_devices",
+        "pyats_search_devices",
+        "pyats_get_operation_log",
+        "pyats_testbed_list",
+        "pyats_testbed_get",
+        "pyats_testbed_sources",
+        "pyats_diff_learned_snapshots",
+    }
+)
+_RESULT_MODE = os.environ.get("PYATS_MCP_RESULT_MODE", "legacy")
+
+
+def present(fn, name, mode=_RESULT_MODE):
+    """Wrap at the MCP boundary only, after an embedding host's own guards."""
+    if mode not in ("legacy", "compact", "structured"):
+        raise ValueError("invalid PYATS_MCP_RESULT_MODE")
+    sig = inspect.signature(fn)
+    hints = typing.get_type_hints(fn, include_extras=True)
+
+    @wraps(fn)
+    async def wire(*args, **kwargs):
+        if collection.enabled and name not in _READ_TOOLS:
+            raw = json.dumps(
+                _refusal(name, CollectionRefused("requires_separate_authorized_runtime"))
+            )
+        else:
+            raw = await fn(*args, **kwargs)
+        if collection.budget:
+            counted = json.loads(raw)
+            if isinstance(counted, dict) and counted.get("budget"):
+                for item in [
+                    counted,
+                    *counted.get("results", []),
+                    *counted.get("device_results", []),
+                ]:
+                    if isinstance(item, dict) and item.get("error") in (
+                        "budget_exhausted",
+                        "budget_unavailable",
+                    ):
+                        _log_op(name, None, json.dumps(counted["budget"]), "error", item["error"])
+                        break
+        if mode == "legacy":
+            return raw
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise ValueError("expected tool result object")
+        text = json.dumps(value, separators=(",", ":"), allow_nan=False)
+        if mode == "compact":
+            return text
+        return CallToolResult(
+            content=[TextContent(type="text", text=text)],
+            structured_content=value,
+            is_error=value.get("status") == "error",
+        )
+
+    wire.__signature__ = sig.replace(
+        parameters=[
+            p.replace(annotation=hints.get(p.name, p.annotation)) for p in sig.parameters.values()
+        ],
+        return_annotation=(
+            typing.Annotated[CallToolResult, dict[str, Any]] if mode == "structured" else str
+        ),
+    )
+    return wire
+
+
+def _tool(**options):
+    def register(fn):
+        mcp.add_tool(present(fn, fn.__name__), **options)
+        return fn
+
+    return register
+
+
+if collection.ttl:
+
+    @_tool()
+    async def pyats_disconnect_all() -> str:
+        """Release this isolated request's cached reads. Check unconfirmed before exit."""
+        return json.dumps(await collection.release(), indent=2)
+
+
 # ===========================================================================
 # DEVICE DISCOVERY TOOLS
 # ===========================================================================
 
 
-@mcp.tool()
+@_tool()
 async def pyats_list_devices() -> str:
     """
     List every device in the testbed with its OS, type, platform, and connections.
@@ -1139,7 +1296,7 @@ async def pyats_list_devices() -> str:
         }
     """
     try:
-        tb = _load_testbed()
+        tb = await asyncio.to_thread(_load_testbed)
         devices = {
             name: {
                 "os": getattr(dev, "os", None),
@@ -1156,7 +1313,7 @@ async def pyats_list_devices() -> str:
         return json.dumps(_err("pyats_list_devices", None, None, str(exc)), indent=2)
 
 
-@mcp.tool()
+@_tool()
 async def pyats_search_devices(query: str, min_score: float = 0.4) -> str:
     """
     Find devices using a partial or approximate name — no exact match required.
@@ -1181,7 +1338,7 @@ async def pyats_search_devices(query: str, min_score: float = 0.4) -> str:
         Results are sorted by score descending (best match first).
     """
     try:
-        tb = _load_testbed()
+        tb = await asyncio.to_thread(_load_testbed)
         q = (query or "").strip().lower()
         if not q:
             return json.dumps(
@@ -1226,7 +1383,7 @@ async def pyats_search_devices(query: str, min_score: float = 0.4) -> str:
 # ===========================================================================
 
 
-@mcp.tool()
+@_tool()
 async def pyats_run_show_command(
     device_name: str,
     command: str,
@@ -1271,7 +1428,7 @@ async def pyats_run_show_command(
                     last["attempt"] = attempt
                 _log_op("pyats_run_show_command", device_name, command, "completed")
                 return json.dumps(last, indent=2)
-            if last.get("outcome_unknown"):
+            if last.get("outcome_unknown") or collection.enabled:
                 break
             logger.warning(
                 "Attempt %d/%d failed for '%s' on %s: %s",
@@ -1294,21 +1451,23 @@ async def pyats_run_show_command(
                 "status": "error",
                 "error": f"Timed out after {timeout}s.",
                 "outcome_unknown": True,
+                "cleanup": "unconfirmed",
             }
             break
         except Exception as exc:
             logger.error("Attempt %d/%d error: %s", attempt, retries, exc, exc_info=True)
-            last = {"status": "error", "error": str(exc)}
+            last = {"status": "error", "error": type(exc).__name__, "outcome_unknown": True}
+            break
 
         if attempt < retries:
             await asyncio.sleep(2)
 
     last["attempts_made"] = attempt
     _log_op("pyats_run_show_command", device_name, command, "error", last.get("error"))
-    return json.dumps(last, indent=2)
+    return json.dumps(collection.annotate(last), indent=2)
 
 
-@mcp.tool()
+@_tool()
 async def pyats_run_show_command_multi(device_names: List[str], command: str) -> str:
     """
     Run ONE show command across MULTIPLE devices in parallel.
@@ -1352,12 +1511,7 @@ async def pyats_run_show_command_multi(device_names: List[str], command: str) ->
         return json.dumps(_err("pyats_run_show_command_multi", None, command, err), indent=2)
 
     try:
-        loop = asyncio.get_running_loop()
-        tasks = [
-            loop.run_in_executor(None, partial(_execute_show_raw, name, command))
-            for name in device_names
-        ]
-        results: List[Dict[str, Any]] = list(await asyncio.gather(*tasks))
+        results = await _reads(_execute_show_raw, device_names, command)
         success = sum(1 for r in results if r.get("status") == "completed")
         for r in results:
             _log_op(
@@ -1368,18 +1522,22 @@ async def pyats_run_show_command_multi(device_names: List[str], command: str) ->
                 r.get("error"),
             )
         return json.dumps(
-            {
-                "status": "completed",
-                "command": command,
-                "summary": {
-                    "total": len(results),
-                    "success": success,
-                    "failed": len(results) - success,
-                },
-                "results": results,
-            },
+            collection.annotate(
+                {
+                    "status": "completed",
+                    "command": command,
+                    "summary": {
+                        "total": len(results),
+                        "success": success,
+                        "failed": len(results) - success,
+                    },
+                    "results": results,
+                }
+            ),
             indent=2,
         )
+    except CollectionRefused as exc:
+        return json.dumps(_refusal("pyats_run_show_command_multi", exc), indent=2)
     except Exception as exc:
         logger.error("pyats_run_show_command_multi failed: %s", exc, exc_info=True)
         return json.dumps(_err("pyats_run_show_command_multi", None, command, str(exc)), indent=2)
@@ -1404,7 +1562,7 @@ def _pcall_show_command(device_names: List[str], command: str) -> List[Dict[str,
     return list(results)
 
 
-@mcp.tool()
+@_tool()
 async def pyats_pcall_show_command(device_names: List[str], command: str) -> str:
     """
     Run ONE show command across MULTIPLE devices, each in its own OS process
@@ -1448,6 +1606,14 @@ async def pyats_pcall_show_command(device_names: List[str], command: str) -> str
         return json.dumps(_err("pyats_pcall_show_command", None, command, err), indent=2)
 
     try:
+        if collection.enabled:
+            return json.dumps(
+                _refusal(
+                    "pyats_pcall_show_command",
+                    CollectionRefused("bounded_collection_requires_threaded_multi"),
+                ),
+                indent=2,
+            )
         results: List[Dict[str, Any]] = await _run_in_executor(
             _pcall_show_command, device_names, command
         )
@@ -1479,7 +1645,7 @@ async def pyats_pcall_show_command(device_names: List[str], command: str) -> str
         return json.dumps(_err("pyats_pcall_show_command", None, command, str(exc)), indent=2)
 
 
-@mcp.tool()
+@_tool()
 async def pyats_show_running_config(device_name: str) -> str:
     """
     Retrieve the full running configuration from a device.
@@ -1495,7 +1661,7 @@ async def pyats_show_running_config(device_name: str) -> str:
         { "status": "completed", "device": "...", "output": "<full running-config>" }
     """
     try:
-        result = await _run_in_executor(
+        result = await _read(
             lambda n: {
                 "status": "completed",
                 "device": n,
@@ -1503,7 +1669,12 @@ async def pyats_show_running_config(device_name: str) -> str:
             },
             device_name,
         )
-        _log_op("pyats_show_running_config", device_name, "show running-config", "completed")
+        _log_op(
+            "pyats_show_running_config",
+            device_name,
+            "show running-config",
+            result.get("status", "error"),
+        )
         return json.dumps(result, indent=2)
     except Exception as exc:
         logger.error("pyats_show_running_config failed: %s", exc, exc_info=True)
@@ -1513,7 +1684,7 @@ async def pyats_show_running_config(device_name: str) -> str:
         )
 
 
-@mcp.tool()
+@_tool()
 async def pyats_show_logging(device_name: str) -> str:
     """
     Retrieve device system logs via 'show logging'.
@@ -1533,11 +1704,11 @@ async def pyats_show_logging(device_name: str) -> str:
         device = None
         try:
             device = _get_device(name)
-            device.enable()
+            _enable(device)
             return {
                 "status": "completed",
                 "device": name,
-                "output": clean_output(device.execute("show logging")),
+                "output": clean_output(_read_cli(device, "show logging")),
             }
         except Exception as exc:
             return {"status": "error", "device": name, "error": str(exc)}
@@ -1545,7 +1716,7 @@ async def pyats_show_logging(device_name: str) -> str:
             _disconnect_device(device)
 
     try:
-        result = await _run_in_executor(_get_logs, device_name)
+        result = await _read(_get_logs, device_name)
         _log_op("pyats_show_logging", device_name, "show logging", result.get("status", "error"))
         return json.dumps(result, indent=2)
     except Exception as exc:
@@ -1555,7 +1726,7 @@ async def pyats_show_logging(device_name: str) -> str:
         )
 
 
-@mcp.tool()
+@_tool()
 async def pyats_device_health(device_name: str) -> str:
     """
     Collect a full structured health snapshot from a device in one call.
@@ -1588,7 +1759,7 @@ async def pyats_device_health(device_name: str) -> str:
       - Want full config?  →  pyats_show_running_config
     """
     try:
-        result = await _run_in_executor(_execute_health, device_name)
+        result = await _read(_execute_health, device_name, minimum=6)
         _log_op(
             "pyats_device_health",
             device_name,
@@ -1602,7 +1773,7 @@ async def pyats_device_health(device_name: str) -> str:
         return json.dumps(_err("pyats_device_health", device_name, None, str(exc)), indent=2)
 
 
-@mcp.tool()
+@_tool()
 async def pyats_learn_feature(
     device_name: str,
     feature: str,
@@ -1651,7 +1822,7 @@ async def pyats_learn_feature(
         return json.dumps(_err("pyats_learn_feature", device_name, feature, str(exc)), indent=2)
 
 
-@mcp.tool()
+@_tool()
 async def pyats_diff_learned_snapshots(
     device_name: str,
     feature: str,
@@ -1724,7 +1895,7 @@ async def pyats_diff_learned_snapshots(
         )
 
 
-@mcp.tool()
+@_tool()
 async def pyats_ping_from_network_device(device_name: str, command: str) -> str:
     """
     Execute a ping from a network device and return parsed or raw results.
@@ -1746,7 +1917,9 @@ async def pyats_ping_from_network_device(device_name: str, command: str) -> str:
           "output": <dict|str>, "parsed": true|false }
     """
     cmd = (command or "").strip()
-    if not cmd.lower().startswith("ping"):
+    if not re.match(r"^ping(?:\s|$)", cmd, re.IGNORECASE) or re.search(
+        r"[\r\n;\x00]", command or ""
+    ):
         return json.dumps(
             _err(
                 "pyats_ping_from_network_device",
@@ -1762,7 +1935,7 @@ async def pyats_ping_from_network_device(device_name: str, command: str) -> str:
         try:
             device = _get_device(name)
             try:
-                device.enable()
+                _enable(device)
             except Exception as exc:
                 logger.warning("Could not enable %s: %s", name, exc)
             return {"status": "completed", "device": name, "command": c, **_read_once(device, c)}
@@ -1772,7 +1945,7 @@ async def pyats_ping_from_network_device(device_name: str, command: str) -> str:
             _disconnect_device(device)
 
     try:
-        result = await _run_in_executor(_ping, device_name, cmd)
+        result = await _read(_ping, device_name, cmd)
         _log_op(
             "pyats_ping_from_network_device",
             device_name,
@@ -1788,7 +1961,7 @@ async def pyats_ping_from_network_device(device_name: str, command: str) -> str:
         )
 
 
-@mcp.tool()
+@_tool()
 async def pyats_get_neighbors(device_name: str) -> str:
     """
     Discover directly connected neighbors via CDP or LLDP.
@@ -1821,7 +1994,7 @@ async def pyats_get_neighbors(device_name: str) -> str:
       pyats_get_neighbors("switch-1")       →  continue hop by hop
     """
     try:
-        result = await _run_in_executor(_execute_get_neighbors, device_name)
+        result = await _read(_execute_get_neighbors, device_name)
         _log_op(
             "pyats_get_neighbors",
             device_name,
@@ -1835,7 +2008,7 @@ async def pyats_get_neighbors(device_name: str) -> str:
         return json.dumps(_err("pyats_get_neighbors", device_name, None, str(exc)), indent=2)
 
 
-@mcp.tool()
+@_tool()
 async def pyats_find_interface_by_ip(
     ip_address: str,
     device_names: Optional[List[str]] = None,
@@ -1875,32 +2048,31 @@ async def pyats_find_interface_by_ip(
         pyats_run_show_command(device, "show ip route <ip>")
     """
     try:
-        tb = _load_testbed()
+        tb = await asyncio.to_thread(_load_testbed)
         names = device_names if device_names else list(tb.devices.keys())
-        loop = asyncio.get_running_loop()
-        tasks = [
-            loop.run_in_executor(None, partial(_execute_find_interface_by_ip, n, ip_address))
-            for n in names
-        ]
-        device_results: List[Dict[str, Any]] = list(await asyncio.gather(*tasks))
+        device_results = await _reads(_execute_find_interface_by_ip, names, ip_address)
         all_matches = [m for dr in device_results for m in dr.get("matches", [])]
         _log_op("pyats_find_interface_by_ip", None, ip_address, "completed")
         return json.dumps(
-            {
-                "status": "completed",
-                "ip_searched": ip_address,
-                "total_devices_searched": len(names),
-                "matches": all_matches,
-                "device_results": device_results,
-            },
+            collection.annotate(
+                {
+                    "status": "completed",
+                    "ip_searched": ip_address,
+                    "total_devices_searched": len(names),
+                    "matches": all_matches,
+                    "device_results": device_results,
+                }
+            ),
             indent=2,
         )
+    except CollectionRefused as exc:
+        return json.dumps(_refusal("pyats_find_interface_by_ip", exc), indent=2)
     except Exception as exc:
         logger.error("pyats_find_interface_by_ip failed: %s", exc, exc_info=True)
         return json.dumps(_err("pyats_find_interface_by_ip", None, ip_address, str(exc)), indent=2)
 
 
-@mcp.tool()
+@_tool()
 async def pyats_run_linux_command(device_name: str, command: str) -> str:
     """
     Execute a Linux shell command on a Linux-based network device.
@@ -1969,7 +2141,7 @@ async def pyats_run_linux_command(device_name: str, command: str) -> str:
 # ===========================================================================
 
 
-@mcp.tool()
+@_tool()
 async def pyats_configure_device(device_name: str, config_commands: Any) -> str:
     """
     Apply configuration to a device.
@@ -2008,7 +2180,7 @@ async def pyats_configure_device(device_name: str, config_commands: Any) -> str:
         return json.dumps(_err("pyats_configure_device", device_name, None, str(exc)), indent=2)
 
 
-@mcp.tool()
+@_tool()
 async def pyats_configure_with_diff(
     device_name: str,
     config_commands: Any,
@@ -2057,7 +2229,7 @@ async def pyats_configure_with_diff(
         return json.dumps(_err("pyats_configure_with_diff", device_name, None, str(exc)), indent=2)
 
 
-@mcp.tool()
+@_tool()
 async def pyats_rollback_config(device_name: str) -> str:
     """
     Restore a device to the state captured before the last pyats_configure_with_diff call.
@@ -2118,7 +2290,7 @@ async def pyats_rollback_config(device_name: str) -> str:
         return json.dumps(_err("pyats_rollback_config", device_name, None, str(exc)), indent=2)
 
 
-@mcp.tool()
+@_tool()
 async def pyats_configure_devices_multi(
     device_names: List[str],
     config_commands: Any,
@@ -2203,7 +2375,7 @@ def _pcall_configure_devices(device_names: List[str], config_commands: Any) -> L
     return list(results)
 
 
-@mcp.tool()
+@_tool()
 async def pyats_pcall_configure_devices(
     device_names: List[str],
     config_commands: Any,
@@ -2368,7 +2540,7 @@ def _execute_rest_request(
         }
 
 
-@mcp.tool()
+@_tool()
 async def pyats_rest_request(
     device_name: str,
     method: str,
@@ -2547,7 +2719,7 @@ def _execute_clean_device(
         }
 
 
-@mcp.tool()
+@_tool()
 async def pyats_clean_device(
     device_name: str,
     commands: List[str],
@@ -2644,7 +2816,7 @@ async def pyats_clean_device(
 # ===========================================================================
 
 
-@mcp.tool()
+@_tool()
 async def pyats_run_dynamic_test(test_script_content: str) -> str:
     """
     Execute a standalone pyATS AEtest script for programmatic validation.
@@ -2831,7 +3003,7 @@ def _run_blitz(actions_yaml: str, device_names: List[str], timeout_s: int = 300)
         return {"status": "error", "error": str(exc), "artifacts_dir": str(run_dir)}
 
 
-@mcp.tool()
+@_tool()
 async def pyats_run_blitz(actions_yaml: str, device_names: List[str]) -> str:
     """
     Run a declarative pyATS Blitz test against one or more devices.
@@ -2969,7 +3141,7 @@ def _run_robot_script(script_content: str, timeout_s: int = 300) -> Dict[str, An
         return {"status": "error", "error": str(exc), "artifacts_dir": str(run_dir)}
 
 
-@mcp.tool()
+@_tool()
 async def pyats_run_robot(robot_script_content: str) -> str:
     """
     Run a Robot Framework test suite with pyATS/Genie keyword libraries
@@ -3103,7 +3275,7 @@ def _execute_xpresso_request(
         return {"status": "error", "method": method_u, "url": url, "error": str(exc)}
 
 
-@mcp.tool()
+@_tool()
 async def pyats_xpresso_request(
     method: str,
     path: str,
@@ -3162,7 +3334,7 @@ async def pyats_xpresso_request(
 # ===========================================================================
 
 
-@mcp.tool()
+@_tool()
 async def pyats_get_operation_log(
     limit: int = 50,
     device_filter: Optional[str] = None,
@@ -3258,6 +3430,8 @@ def _static_raw() -> Dict[str, Any]:
 def _set_active_testbed(name: Optional[str]) -> None:
     """Switch the active testbed and drop connections that belonged to the old one."""
     with _INVENTORY_LOCK:
+        if collection.busy or collection.idle:
+            raise tbb.TestbedBuildError("release collection leases before switching inventory")
         _dynamic_testbeds.activate(name)
         _testbed_cache.update(tb=None, identity=None)
         with _STATE_LOCK:
@@ -3370,7 +3544,7 @@ def _fetch_records(
     )
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 async def pyats_testbed_sources() -> str:
     """
     Show which testbed sources this server can build from, and the active testbed.
@@ -3428,7 +3602,7 @@ async def pyats_testbed_sources() -> str:
         return json.dumps(_err("pyats_testbed_sources", None, None, str(exc)), indent=2)
 
 
-@mcp.tool(annotations=_RO_REMOTE)
+@_tool(annotations=_RO_REMOTE)
 async def pyats_testbed_source_inventories(profile: Optional[str] = None) -> str:
     """
     List the Itential Inventory Manager inventories available as testbed sources.
@@ -3478,7 +3652,7 @@ async def pyats_testbed_source_inventories(profile: Optional[str] = None) -> str
         )
 
 
-@mcp.tool(annotations=_BUILD)
+@_tool(annotations=_BUILD)
 async def pyats_testbed_build(
     name: str,
     source: str = "itential_inventory",
@@ -3665,7 +3839,7 @@ async def pyats_testbed_build(
         )
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 async def pyats_testbed_list() -> str:
     """List the in-memory dynamic testbeds, which one is active, and the static testbed."""
     try:
@@ -3683,7 +3857,7 @@ async def pyats_testbed_list() -> str:
         return json.dumps(_err("pyats_testbed_list", None, None, str(exc)), indent=2)
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 async def pyats_testbed_get(
     name: str, device: Optional[str] = None, offset: int = 0, limit: int = 50, as_yaml: bool = False
 ) -> str:
@@ -3731,7 +3905,7 @@ async def pyats_testbed_get(
         return json.dumps(_err("pyats_testbed_get", device, name, str(exc)), indent=2)
 
 
-@mcp.tool(annotations=_STATEFUL)
+@_tool(annotations=_STATEFUL)
 async def pyats_testbed_activate(name: str) -> str:
     """
     Make a dynamic testbed the one every pyATS tool operates on (list devices,
@@ -3754,7 +3928,7 @@ async def pyats_testbed_activate(name: str) -> str:
         return json.dumps(_err("pyats_testbed_activate", None, name, str(exc)), indent=2)
 
 
-@mcp.tool(annotations=_DELETE)
+@_tool(annotations=_DELETE)
 async def pyats_testbed_delete(name: str) -> str:
     """Delete a dynamic testbed and its file. If active, restore the static testbed."""
     try:
@@ -3791,7 +3965,7 @@ def _validate_testbed(
     return result
 
 
-@mcp.tool(annotations=_RO_REMOTE)
+@_tool(annotations=_RO_REMOTE)
 async def pyats_testbed_validate(
     name: str, check_reachability: bool = False, devices: Optional[List[str]] = None
 ) -> str:

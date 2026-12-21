@@ -115,8 +115,52 @@ def parity(server, device_class):
             raw = "synthetic unrecognized line"
             failed = server._execute_show_command("offline", cmd)
             assert not failed["parsed"] and failed["output"] == raw and calls == [cmd], platform
-        cases[platform] = {"equal": True, "success_calls": 1, "fallback_calls": 1}
+        raw = next(text for os_name, _, text in SAMPLES if platform == os_name)
+        calls.clear()
+        with patch.object(server, "_get_device", return_value=device):
+            guarded = server.Collection({"PYATS_MCP_MAX_CLI": "1"})
+            answer = asyncio.run(guarded.batch(server._execute_show_command, ["offline"], cmd))[0]
+            assert answer["parsed"] and answer["output"] == original and calls == [cmd], platform
+            assert guarded.budget.summary()["cli_used"] == 1
+        cases[platform] = {"equal": True, "success_calls": 1, "fallback_calls": 1, "metered": True}
     return cases
+
+
+async def sizes(server):
+    # Include both content and structuredContent exactly as serialized by MCP.
+    from mcp.server.mcpserver import MCPServer
+
+    payload = {
+        "status": "completed",
+        "device": "lab",
+        "command": "show interfaces",
+        "parsed": True,
+        "output": {
+            f"GigabitEthernet0/{i}": {
+                "state": "up",
+                "address": f"192.0.2.{i}",
+                "statistics": {"errors": 0, "packets": 1042 * i},
+            }
+            for i in range(1, 51)
+        },
+    }
+
+    async def sample() -> str:
+        return json.dumps(payload, indent=2)
+
+    measured = {}
+    for mode in ("legacy", "compact", "structured"):
+        sdk = MCPServer("offline")
+        sdk.add_tool(server.present(sample, "pyats_run_show_command", mode))
+        answer = await sdk.call_tool("sample", {})
+        assert json.loads(answer.content[0].text) == payload
+        if mode == "structured":
+            assert answer.structured_content == payload
+        else:
+            assert json.loads(answer.structured_content["result"]) == payload
+        measured[mode] = len(answer.model_dump_json(by_alias=True, exclude_none=True).encode())
+    assert measured["legacy"] > measured["compact"] > measured["structured"]
+    return measured
 
 
 def check(server, path):
@@ -126,6 +170,8 @@ def check(server, path):
         "pyats": version("pyats"),
         "genie": version("genie.libs.parser"),
         "parsers": parity(server, Device),
+        "mcp": version("mcp"),
+        "wire_bytes": asyncio.run(sizes(server)),
     }
     server.loader.load(inventory(1))
     reference = None
@@ -148,7 +194,8 @@ def check(server, path):
         assert len(listed["devices"]) == len(found["matches"]) == 300
         actual = {}
         for name in listed["devices"]:
-            dev = tb.devices.get(name)
+            with patch.object(tb.devices.get(name), "is_connected", return_value=True):
+                dev = server._get_device(name, testbed=tb)
             assert dev is tb.devices.get(name)
             cli = dev.connections.cli
             actual[name] = (
