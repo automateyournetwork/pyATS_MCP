@@ -354,7 +354,7 @@ internal fan-out. Calls targeting the same device are serialized for the full to
 operation, including config snapshots and diffs; independent devices can execute
 concurrently. Dynamic Python/Robot tests reserve all testbed devices. Scripts that
 connect to devices outside the supplied testbed remain responsible for their own
-concurrency. Connection TTL eviction occurs when that device is next used.
+concurrency. Scoped TTL eviction runs on an idle timer.
 
 Tasks survive HTTP disconnects in both stateful and stateless modes. SQLite commits
 the handle before returning it and preserves terminal results across restarts.
@@ -597,3 +597,33 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full setup and PR workflow.
 ## License
 
 [MIT](LICENSE)
+
+## Efficient inventory, capture and collection
+
+Ordinary show, ping and diagnostic helpers capture a response once and parse that text. A supported parser failure returns the cleaned text with `parsed: false` and a short `parse_error`. A transport error after dispatch remains an uncertain outcome. Reconcile it before scheduling further work. A parser can ask for additional, distinct commands. The limited profile accounts for these separately.
+
+| Optional setting | Default | Effect |
+|---|---|---|
+| `PYATS_MCP_TESTBED_LAZY=1` | off | Validate independent static rows in small native batches. Construct and retain one native parent per selected name within a generation. |
+| `PYATS_MCP_TESTBED_RELOAD=change` | ttl | Recheck file content and environment references on access. Selective loading and scoped caching also do this. |
+| `PYATS_MCP_RESULT_MODE` | legacy | `compact` removes JSON whitespace. `structured` supplies the object in structuredContent and compact JSON in text. Structured tool errors set isError. |
+| `PYATS_MCP_CALL_TIMEOUT` | unset | Positive seconds through job admission, worker queueing and reads, up to 3600. Keep the HTTP client timeout longer. |
+| `PYATS_MCP_MAX_PARALLEL` | unset | Bound simultaneous device workers to 1–256. In the limited profile the fallback cap is 32. |
+| `PYATS_MCP_MAX_ABANDONED` | unset | Further cap simultaneous workers to limit how many can be stranded. A stalled worker continues to occupy capacity. |
+| `PYATS_MCP_MAX_CLI`, `PYATS_MCP_MAX_DEVICES` | unset | Positive limits for diagnostic commands and distinct device attempts. |
+| `PYATS_MCP_CONN_CACHE_TTL` | 0 | Authenticated single-request reuse for up to 3600 idle seconds. Active timers expire unused connections. |
+| `PYATS_MCP_MAX_CACHED` | 8 | Maximum idle connections per scoped service, up to 256. |
+
+Aliases, anchors, topology references, extensions and unsupported inventory shapes use native loading. External dependencies can require native reloading on each access. A failed replacement leaves the last generation in memory and refuses new access until the inventory is valid. The normal time-based loader and dynamic activation are unchanged when the options are off.
+
+### Limited read profile
+
+A deadline, worker limit, device or CLI budget, shared ledger or positive connection TTL selects the read profile. It accepts single and multi show, health, neighbor, interface, ping, logging, inline running configuration, inventory inspection, operation history and snapshot comparison. Use `pyats_run_show_command_multi` for bounded fan-out. Mutations, private changes, forked pCalls, external jobs, arbitrary shell, dynamic activation and opaque learners need their own separately authorized environment. These limits supplement existing permissions and SSH verification. Specify canonical device names.
+
+A budget reserves the entire minimum batch before connecting, charges actual CLI attempts at dispatch and releases unused command capacity. Distinct resource attempts count even on connection failure. Implicit parser commands and alternate commands must obtain capacity before dispatch. A refused extra command can return partial evidence with an error. Check individual device results for mixed batches. Default setup commands are disabled and explicit enable attempts are counted separately under `budget.init_cli`. Avoid connection plugins that send independent CLI outside this execution boundary.
+
+For one service, set the two limits as needed. For delegated workers on one host, have the trusted launcher inject the **same** unique `PYATS_MCP_REQUEST_SCOPE` (32–128 ASCII letters, digits, underscore or hyphen), immutable limits and absolute `PYATS_MCP_BUDGET_DB` file in a dedicated owner-only directory. One private SQLite ledger belongs to one authorized principal, request, inventory and device context. Place it on a local filesystem with locking. A fresh scope needs a new file. Use distinct task stores per worker. Keep ledgers for reconciliation after interruptions. Do not return the ID or file path to a model or accept either as an RPC argument.
+
+For reuse, isolate the service to that one authorized request with its own bearer token and scope. Do not share a bearer, process or cached connection between principals, tenants, contexts or requests. With limits also provide the matching budget ledger. Only an unchanged inventory and the same physical device can borrow a live cached session. Use `pyats_disconnect_all` on completion and check for zero `unconfirmed`. End the dedicated process. TTL expiry, errors and graceful shutdown also initiate cleanup. A deadline stops further commands and reports an unconfirmed running worker until it exits. A failed disconnect fences that device. Inspect the transport before replacing a fenced process. A forced kill or blocked transport provides no proof of remote logout.
+
+[Offline reproduction and measured examples](benchmark/README.md)
