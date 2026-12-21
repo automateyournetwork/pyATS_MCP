@@ -25,6 +25,7 @@ on its own; pyats_mcp_server.py wires it into the tools.
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -33,8 +34,11 @@ import socket
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -64,7 +68,9 @@ def redact(obj: Any) -> Any:
     """Return a copy of *obj* with credential-shaped values masked."""
     if isinstance(obj, dict):
         return {
-            k: ("<redacted>" if isinstance(k, str) and _SECRET_KEY_RE.search(k) and v else redact(v))
+            k: (
+                "<redacted>" if isinstance(k, str) and _SECRET_KEY_RE.search(k) and v else redact(v)
+            )
             for k, v in obj.items()
         }
     if isinstance(obj, list):
@@ -126,7 +132,9 @@ def resolve(rec: Dict[str, Any], spec: Any) -> Any:
         if "literal" in spec:
             val: Any = spec["literal"]
         elif "template" in spec:
-            val = resolve(rec, spec["template"] if "{" in spec["template"] else "literal:" + spec["template"])
+            val = resolve(
+                rec, spec["template"] if "{" in spec["template"] else "literal:" + spec["template"]
+            )
         elif "path" in spec:
             val = get_path(rec, spec["path"])
         else:
@@ -135,7 +143,7 @@ def resolve(rec: Dict[str, Any], spec: Any) -> Any:
             val = val[0] if val else None
         if val is not None and spec.get("regex"):
             m = re.search(spec["regex"], str(val))
-            val = (m.group(1) if m and m.groups() else (m.group(0) if m else None))
+            val = m.group(1) if m and m.groups() else (m.group(0) if m else None)
         if spec.get("map") and val is not None:
             mapped = spec["map"]
             val = mapped.get(val, mapped.get(str(val), mapped.get(str(val).lower(), val)))
@@ -145,7 +153,7 @@ def resolve(rec: Dict[str, Any], spec: Any) -> Any:
     if not isinstance(spec, str):
         return spec
     if spec.startswith("literal:"):
-        return spec[len("literal:"):]
+        return spec[len("literal:") :]
     if "{" in spec:
 
         def sub(m: "re.Match[str]") -> str:
@@ -388,7 +396,9 @@ def _match(rec: Dict[str, Any], rule: Dict[str, Any]) -> bool:
     raise TestbedBuildError(f"filter rule needs equals/in/contains/regex: {rule}")
 
 
-def apply_filters(records: List[Dict[str, Any]], filters: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def apply_filters(
+    records: List[Dict[str, Any]], filters: Optional[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
     if not filters:
         return records
     inc, exc = filters.get("include") or [], filters.get("exclude") or []
@@ -407,11 +417,15 @@ def apply_filters(records: List[Dict[str, Any]], filters: Optional[Dict[str, Any
 # ---------------------------------------------------------------------------
 def _check_env_name(label: str, name: str) -> str:
     if not ENV_NAME_RE.match(name):
-        raise TestbedBuildError(f"{label} must be an environment variable NAME (got {name!r}); never pass secrets inline")
+        raise TestbedBuildError(
+            f"{label} must be an environment variable NAME; never pass secrets inline"
+        )
     return name
 
 
-def build_credentials(spec: Optional[Dict[str, Any]], static_raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def build_credentials(
+    spec: Optional[Dict[str, Any]], static_raw: Optional[Dict[str, Any]]
+) -> Dict[str, Any]:
     """
     credentials spec -> testbed.credentials block made only of %ENV{} references.
 
@@ -424,7 +438,9 @@ def build_credentials(spec: Optional[Dict[str, Any]], static_raw: Optional[Dict[
     if spec.get("from") == "static":
         creds = ((static_raw or {}).get("testbed") or {}).get("credentials")
         if not creds:
-            raise TestbedBuildError("credentials.from='static' but the static testbed defines no testbed.credentials")
+            raise TestbedBuildError(
+                "credentials.from='static' but the static testbed defines no testbed.credentials"
+            )
         return json.loads(json.dumps(creds))
     u = _check_env_name("username_env", spec.get("username_env", "PYATS_DEVICE_USERNAME"))
     p = _check_env_name("password_env", spec.get("password_env", "PYATS_DEVICE_PASSWORD"))
@@ -486,7 +502,9 @@ def build_testbed(
 
         os_val, known = normalize_os(resolve(rec, mapping.get("os")) or default_os, os_map)
         if os_val is None:
-            skipped.append({"record": label, "reason": "no os/platform (set mapping.os, default_os or os_map)"})
+            skipped.append(
+                {"record": label, "reason": "no os/platform (set mapping.os, default_os or os_map)"}
+            )
             continue
         if not known:
             unknown_os.add(os_val)
@@ -517,14 +535,17 @@ def build_testbed(
 
     if unknown_os:
         warnings.append(
-            f"os value(s) {sorted(unknown_os)} are not in the known alias table and were passed through "
+            f"os value(s) {sorted(unknown_os)} are not in the known alias table "
+            "and were passed through "
             "unchanged; use os_map to translate them to pyATS os names"
         )
     if not devices:
         reasons: Dict[str, int] = {}
         for s in skipped:
             reasons[s["reason"]] = reasons.get(s["reason"], 0) + 1
-        raise TestbedBuildError(f"no devices could be built from {len(records)} record(s); skip reasons: {reasons}")
+        raise TestbedBuildError(
+            f"no devices could be built from {len(records)} record(s); skip reasons: {reasons}"
+        )
 
     tb = {
         "testbed": {"name": name, "credentials": credentials},
@@ -541,7 +562,9 @@ def build_testbed(
     return tb, report
 
 
-def merge_raw(base: Dict[str, Any], extra: Dict[str, Any], name: str) -> Tuple[Dict[str, Any], List[str]]:
+def merge_raw(
+    base: Dict[str, Any], extra: Dict[str, Any], name: str
+) -> Tuple[Dict[str, Any], List[str]]:
     """Merge *extra* devices into a copy of *base*; base wins on name clashes."""
     out = json.loads(json.dumps(base))
     out.setdefault("devices", {})
@@ -570,8 +593,10 @@ def allowed_hosts() -> set:
     """Hosts the generic REST fetcher may call: configured source URLs + explicit extras."""
     hosts = set()
     for k, v in os.environ.items():
-        if v and (k in ("PLATFORM_URL", "NETBOX_URL", "NAUTOBOT_URL", "CATALYST_CENTER_URL")
-                  or re.match(r"^(ITENTIAL_.+_URL|[A-Z0-9_]+_SOURCE_URL)$", k)):
+        if v and (
+            k in ("PLATFORM_URL", "NETBOX_URL", "NAUTOBOT_URL", "CATALYST_CENTER_URL")
+            or re.match(r"^(ITENTIAL_.+_URL|[A-Z0-9_]+_SOURCE_URL)$", k)
+        ):
             h = _hostname(v)
             if h:
                 hosts.add(h)
@@ -620,7 +645,10 @@ def itential_config(profile: Optional[str]) -> Dict[str, Any]:
         pre = f"ITENTIAL_{profile.upper()}_"
         keys = ("URL", "AUTH_METHOD", "CLIENT_ID", "CLIENT_SECRET", "USERNAME", "PASSWORD")
         cfg = {k: _env(pre + k) for k in keys}
-        hint = f"ITENTIAL_{profile.upper()}_URL (+ _AUTH_METHOD, _CLIENT_ID/_CLIENT_SECRET or _USERNAME/_PASSWORD)"
+        hint = (
+            f"ITENTIAL_{profile.upper()}_URL (+ _AUTH_METHOD, "
+            "_CLIENT_ID/_CLIENT_SECRET or _USERNAME/_PASSWORD)"
+        )
     else:
         pre = "PLATFORM_"
         cfg = {
@@ -631,7 +659,10 @@ def itential_config(profile: Optional[str]) -> Dict[str, Any]:
             "USERNAME": _env("PLATFORM_USERNAME"),
             "PASSWORD": _env("PLATFORM_PASSWORD"),
         }
-        hint = "PLATFORM_URL, AUTH_METHOD, CLIENT_ID/CLIENT_SECRET (or PLATFORM_USERNAME/PLATFORM_PASSWORD)"
+        hint = (
+            "PLATFORM_URL, AUTH_METHOD, CLIENT_ID/CLIENT_SECRET "
+            "(or PLATFORM_USERNAME/PLATFORM_PASSWORD)"
+        )
     if not cfg["URL"]:
         raise TestbedBuildError(f"Itential Platform is not configured on the server: set {hint}")
     cfg["URL"] = cfg["URL"].rstrip("/")
@@ -654,19 +685,29 @@ class ItentialClient:
         method = (c["AUTH_METHOD"] or ("oauth" if c["CLIENT_ID"] else "local")).lower()
         if method == "oauth":
             if not (c["CLIENT_ID"] and c["CLIENT_SECRET"]):
-                raise TestbedBuildError("OAuth selected but CLIENT_ID/CLIENT_SECRET are not set on the server")
+                raise TestbedBuildError(
+                    "OAuth selected but CLIENT_ID/CLIENT_SECRET are not set on the server"
+                )
             r = self.s.post(
                 f"{base}/oauth/token",
-                data={"grant_type": "client_credentials", "client_id": c["CLIENT_ID"], "client_secret": c["CLIENT_SECRET"]},
+                data={
+                    "grant_type": "client_credentials",
+                    "client_id": c["CLIENT_ID"],
+                    "client_secret": c["CLIENT_SECRET"],
+                },
                 timeout=HTTP_TIMEOUT,
             )
             r.raise_for_status()
             self._headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
         else:
             if not (c["USERNAME"] and c["PASSWORD"]):
-                raise TestbedBuildError("local auth selected but username/password are not set on the server")
+                raise TestbedBuildError(
+                    "local auth selected but username/password are not set on the server"
+                )
             r = self.s.post(
-                f"{base}/login", json={"username": c["USERNAME"], "password": c["PASSWORD"]}, timeout=HTTP_TIMEOUT
+                f"{base}/login",
+                json={"username": c["USERNAME"], "password": c["PASSWORD"]},
+                timeout=HTTP_TIMEOUT,
             )
             r.raise_for_status()
             self._params = {"token": r.text.strip().strip('"')}
@@ -675,12 +716,16 @@ class ItentialClient:
         if not self._headers and not self._params:
             self._login()
         q = {**(params or {}), **self._params}
-        r = self.s.get(f"{self.cfg['URL']}{path}", headers=self._headers, params=q, timeout=HTTP_TIMEOUT)
+        r = self.s.get(
+            f"{self.cfg['URL']}{path}", headers=self._headers, params=q, timeout=HTTP_TIMEOUT
+        )
         if r.status_code in (401, 403):  # token expired mid-run: re-auth once
             self._headers, self._params = {}, {}
             self._login()
             q = {**(params or {}), **self._params}
-            r = self.s.get(f"{self.cfg['URL']}{path}", headers=self._headers, params=q, timeout=HTTP_TIMEOUT)
+            r = self.s.get(
+                f"{self.cfg['URL']}{path}", headers=self._headers, params=q, timeout=HTTP_TIMEOUT
+            )
         r.raise_for_status()
         body = r.json()
         return body.get("result", body) if isinstance(body, dict) else body
@@ -697,8 +742,9 @@ class ItentialClient:
     def nodes(self, inventory: str, max_nodes: int) -> List[Dict[str, Any]]:
         out, page = [], 1
         while True:
+            name = requests.utils.quote(inventory, safe="")
             res = self.get(
-                f"/inventory_manager/v1/inventories/{requests.utils.quote(inventory, safe='')}/nodes",
+                f"/inventory_manager/v1/inventories/{name}/nodes",
                 {"page": page, "pageSize": 100},
             )
             for n in res.get("data", []):
@@ -710,7 +756,10 @@ class ItentialClient:
 
 
 def fetch_itential(
-    inventories: List[str], profile: Optional[str], max_nodes: int, client: Optional[ItentialClient] = None
+    inventories: List[str],
+    profile: Optional[str],
+    max_nodes: int,
+    client: Optional[ItentialClient] = None,
 ) -> List[Dict[str, Any]]:
     cl = client or ItentialClient(profile)
     available = None
@@ -721,7 +770,9 @@ def fetch_itential(
         except requests.HTTPError as exc:
             if exc.response is not None and exc.response.status_code == 404:
                 available = available or [i["name"] for i in cl.list_inventories()]
-                raise TestbedBuildError(f"inventory {inv!r} not found; available: {available}") from exc
+                raise TestbedBuildError(
+                    f"inventory {inv!r} not found; available: {available}"
+                ) from exc
             raise
         if len(recs) >= max_nodes:
             break
@@ -735,7 +786,9 @@ def _bearer_headers(spec: Dict[str, str]) -> Dict[str, str]:
         _check_env_name(f"headers_env[{h}]", var)
         val = _env(var)
         if not val:
-            raise TestbedBuildError(f"environment variable {var} (for header {h}) is not set on the server")
+            raise TestbedBuildError(
+                f"environment variable {var} (for header {h}) is not set on the server"
+            )
         out[h] = val
     return out
 
@@ -755,8 +808,10 @@ def fetch_rest(
     GET a JSON REST endpoint with optional pagination.
 
     pagination: {"type": "next_url", "path": "next"}                       (NetBox/Nautobot/DRF)
-                {"type": "offset", "offset_param": "offset", "limit_param": "limit", "size": 500, "start": 1}
-                {"type": "page", "page_param": "page", "size_param": "pageSize", "size": 100, "total_pages_path": "totalPages"}
+                {"type": "offset", "offset_param": "offset", "limit_param": "limit",
+                 "size": 500, "start": 1}
+                {"type": "page", "page_param": "page", "size_param": "pageSize",
+                 "size": 100, "total_pages_path": "totalPages"}
     """
     host = _hostname(url)
     if urlparse(url).scheme not in ("http", "https") or not host:
@@ -782,10 +837,16 @@ def fetch_rest(
         elif ptype == "page":
             qq[pg.get("page_param", "page")] = page
             qq[pg.get("size_param", "pageSize")] = pg.get("size", 100)
-        r = s.get(cur_url, headers=headers, params=qq if cur_url == url else None, timeout=HTTP_TIMEOUT)
+        r = s.get(
+            cur_url, headers=headers, params=qq if cur_url == url else None, timeout=HTTP_TIMEOUT
+        )
         r.raise_for_status()
         body = r.json()
-        chunk = extract_records(body, records_path) if (records_path or isinstance(body, (list, dict))) else []
+        chunk = (
+            extract_records(body, records_path)
+            if (records_path or isinstance(body, (list, dict)))
+            else []
+        )
         recs.extend(chunk)
         if len(recs) >= max_records:
             return recs[:max_records]
@@ -808,11 +869,15 @@ def fetch_rest(
     return recs
 
 
-def fetch_catalyst_center(max_records: int, session: Optional[requests.Session] = None) -> List[Dict[str, Any]]:
+def fetch_catalyst_center(
+    max_records: int, session: Optional[requests.Session] = None
+) -> List[Dict[str, Any]]:
     base = _env("CATALYST_CENTER_URL").rstrip("/")
     user, pw = _env("CATALYST_CENTER_USERNAME"), _env("CATALYST_CENTER_PASSWORD")
     if not (base and user and pw):
-        raise TestbedBuildError("set CATALYST_CENTER_URL, CATALYST_CENTER_USERNAME, CATALYST_CENTER_PASSWORD on the server")
+        raise TestbedBuildError(
+            "set CATALYST_CENTER_URL, CATALYST_CENTER_USERNAME, CATALYST_CENTER_PASSWORD on server"
+        )
     s = session or requests.Session()
     verify = _env("CATALYST_CENTER_VERIFY_TLS") or _env("CATALYST_CENTER_VERIFY_SSL")
     s.verify = verify not in ("0", "false", "False")
@@ -821,7 +886,12 @@ def fetch_catalyst_center(max_records: int, session: Optional[requests.Session] 
     hdr = {"X-Auth-Token": r.json()["Token"]}
     recs, offset, size = [], 1, 500
     while len(recs) < max_records:
-        r = s.get(f"{base}/dna/intent/api/v1/network-device", headers=hdr, params={"offset": offset, "limit": size}, timeout=HTTP_TIMEOUT)
+        r = s.get(
+            f"{base}/dna/intent/api/v1/network-device",
+            headers=hdr,
+            params={"offset": offset, "limit": size},
+            timeout=HTTP_TIMEOUT,
+        )
         r.raise_for_status()
         chunk = r.json().get("response", [])
         recs.extend(chunk)
@@ -831,7 +901,9 @@ def fetch_catalyst_center(max_records: int, session: Optional[requests.Session] 
     return recs[:max_records]
 
 
-def fetch_token_api(kind: str, max_records: int, session: Optional[requests.Session] = None) -> List[Dict[str, Any]]:
+def fetch_token_api(
+    kind: str, max_records: int, session: Optional[requests.Session] = None
+) -> List[Dict[str, Any]]:
     """NetBox / Nautobot: ``Authorization: Token <NETBOX_TOKEN>`` against /api/dcim/devices/."""
     up = kind.upper()
     base, token = _env(f"{up}_URL").rstrip("/"), _env(f"{up}_TOKEN")
@@ -840,10 +912,14 @@ def fetch_token_api(kind: str, max_records: int, session: Optional[requests.Sess
     s = session or requests.Session()
     s.verify = _env(f"{up}_VERIFY_TLS") not in ("0", "false", "False")
     url: Optional[str] = f"{base}/api/dcim/devices/"
-    params: Optional[Dict[str, Any]] = {"limit": 200, "status": "active"} if kind == "netbox" else {"limit": 200, "depth": 1}
+    params: Optional[Dict[str, Any]] = (
+        {"limit": 200, "status": "active"} if kind == "netbox" else {"limit": 200, "depth": 1}
+    )
     recs: List[Dict[str, Any]] = []
     while url and len(recs) < max_records:
-        r = s.get(url, headers={"Authorization": f"Token {token}"}, params=params, timeout=HTTP_TIMEOUT)
+        r = s.get(
+            url, headers={"Authorization": f"Token {token}"}, params=params, timeout=HTTP_TIMEOUT
+        )
         r.raise_for_status()
         body = r.json()
         recs.extend(body.get("results", []))
@@ -883,7 +959,9 @@ class TestbedRegistry:
             raise TestbedBuildError("name must match [A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
         with self._lock:
             if name not in self._entries and len(self._entries) >= MAX_REGISTRY_ENTRIES:
-                raise TestbedBuildError(f"registry full ({MAX_REGISTRY_ENTRIES}); delete a testbed first")
+                raise TestbedBuildError(
+                    f"registry full ({MAX_REGISTRY_ENTRIES}); delete a testbed first"
+                )
             old = self._entries.get(name)
             if old and old.file:
                 old.file.unlink(missing_ok=True)
@@ -893,7 +971,9 @@ class TestbedRegistry:
     def get(self, name: str) -> Entry:
         with self._lock:
             if name not in self._entries:
-                raise TestbedBuildError(f"no dynamic testbed named {name!r}; have {sorted(self._entries)}")
+                raise TestbedBuildError(
+                    f"no dynamic testbed named {name!r}; have {sorted(self._entries)}"
+                )
             return self._entries[name]
 
     def names(self) -> List[str]:
@@ -913,7 +993,9 @@ class TestbedRegistry:
     def activate(self, name: Optional[str]) -> None:
         with self._lock:
             if name is not None and name not in self._entries:
-                raise TestbedBuildError(f"no dynamic testbed named {name!r}; have {sorted(self._entries)}")
+                raise TestbedBuildError(
+                    f"no dynamic testbed named {name!r}; have {sorted(self._entries)}"
+                )
             self._active = name
 
     def active_entry(self) -> Optional[Entry]:
@@ -950,14 +1032,18 @@ def unresolved_env(raw: Dict[str, Any]) -> List[str]:
     return [v for v in env_refs(raw) if not os.getenv(v)]
 
 
-def tcp_probe(raw: Dict[str, Any], names: Optional[List[str]] = None, timeout: float = 3.0, workers: int = 32) -> Dict[str, Any]:
+def tcp_probe(
+    raw: Dict[str, Any], names: Optional[List[str]] = None, timeout: float = 3.0, workers: int = 32
+) -> Dict[str, Any]:
     """Parallel TCP connect test to each device's default connection (no login)."""
     targets: Dict[str, Tuple[str, int]] = {}
     for dname, dev in (raw.get("devices") or {}).items():
         if names and dname not in names:
             continue
         conns = dev.get("connections") or {}
-        via = (conns.get("defaults") or {}).get("via") or next((k for k in conns if k != "defaults"), None)
+        via = (conns.get("defaults") or {}).get("via") or next(
+            (k for k in conns if k != "defaults"), None
+        )
         c = conns.get(via) or {}
         host = c.get("ip") or c.get("host")
         if host and not str(host).startswith("%"):
@@ -975,4 +1061,135 @@ def tcp_probe(raw: Dict[str, Any], names: Optional[List[str]] = None, timeout: f
         results = dict(ex.map(probe, targets.items()))
     ok = sorted(n for n, s in results.items() if s == "reachable")
     bad = {n: s for n, s in results.items() if s != "reachable"}
-    return {"checked": len(results), "reachable": len(ok), "unreachable": bad if len(bad) <= 50 else dict(list(bad.items())[:50])}
+    return {
+        "checked": len(results),
+        "reachable": len(ok),
+        "unreachable": bad if len(bad) <= 50 else dict(list(bad.items())[:50]),
+    }
+
+
+# Static inventory acceleration -------------------------------------------------
+# Use native pyATS validation via a callback. This module has no pyATS dependency.
+class _UniqueLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep)
+        if len(mapping) != len(node.value):
+            raise ValueError("duplicate key in static inventory")
+        return mapping
+
+
+def _independent(raw):
+    if not isinstance(raw, dict) or set(raw) - {"testbed", "devices"}:
+        return False
+    spec, rows = raw.get("testbed", {}), raw.get("devices")
+    if (
+        not isinstance(spec, dict)
+        or set(spec) - {"name", "credentials"}
+        or not isinstance(rows, dict)
+        or not rows
+    ):
+        return False
+    for name, row in rows.items():
+        if not isinstance(name, str) or not NAME_RE.fullmatch(name) or not isinstance(row, dict):
+            return False
+        if set(row) - {"os", "type", "platform", "connections", "credentials"}:
+            return False
+        connections = row.get("connections", {})
+        if not isinstance(connections, dict) or set(connections) - {"cli", "defaults"}:
+            return False
+        if connections.get("defaults", {}) not in ({}, {"class": "unicon.Unicon"}):
+            return False
+        cli = connections.get("cli", {})
+        allowed = {"protocol", "ip", "port", "settings", "arguments", "ssh_options", "credentials"}
+        if not isinstance(cli, dict) or set(cli) - allowed:
+            return False
+    return True
+
+
+def _identity(data):
+    refs = sorted(set(_ENV_REF_RE.findall(data.decode("utf-8"))))
+    values = []
+    for name in refs:
+        if not ENV_NAME_RE.fullmatch(name) or not os.getenv(name):
+            raise ValueError("missing inventory environment binding")
+        values.append((name, os.environ[name]))
+    return hashlib.sha256(data + b"\0" + json.dumps(values).encode()).digest()
+
+
+class StaticView(Mapping):
+    """One native owner per selected name per generation. Metadata holds no credentials."""
+
+    def __init__(self, raw, load, data, identity):
+        self._raw = raw
+        self._load = load
+        self._data = data
+        self._identity = identity
+        self._lock = threading.Lock()
+        self._live = {}
+        self.descriptions = {}
+        names = list(raw["devices"])
+        # Native schema checks include *unselected* rows. Keep only public list
+        # attributes. Independent groups avoid quadratic full-inventory work.
+        for start in range(0, len(names), 10):
+            group = names[start : start + 10]
+            check = self._batch(group)
+            if list(check.devices) != group:
+                raise ValueError("native device names changed")
+            for name, dev in check.devices.items():
+                self.descriptions[name] = SimpleNamespace(
+                    os=getattr(dev, "os", None),
+                    type=getattr(dev, "type", None),
+                    platform=getattr(dev, "platform", None),
+                    connections=dict.fromkeys(getattr(dev, "connections", {}).keys()),
+                )
+        self.devices = self
+
+    def _batch(self, names):
+        return self._load(
+            deepcopy(
+                {
+                    "testbed": self._raw["testbed"],
+                    "devices": {n: self._raw["devices"][n] for n in names},
+                }
+            )
+        )
+
+    def __len__(self):
+        return len(self.descriptions)
+
+    def __iter__(self):
+        return iter(self.descriptions)
+
+    def __getitem__(self, name):
+        if name not in self.descriptions:
+            raise KeyError(name)
+        with self._lock:
+            if _identity(self._data) != self._identity:
+                raise ValueError("inventory environment changed")
+            # Inherited credentials use a weak reference to the parent testbed.
+            # Pin the parent, not just the selected device, for this generation.
+            if name not in self._live:
+                self._live[name] = self._batch([name])
+            return self._live[name].devices[name]
+
+
+def static_candidate(path: Path, load: Callable, *, selective: bool, previous=None):
+    """Resolve an immutable generation. Failure never publishes a partial map."""
+    data = path.read_bytes()
+    identity = (str(path.resolve()), _identity(data))
+    if previous and previous.get("tb") is not None and identity == previous.get("identity"):
+        return previous["tb"], identity
+    # Includes, native markup, anchors and aliases can require information
+    # outside this document. Do not cache these by root file identity alone.
+    plain = _ENV_REF_RE.sub("", data.decode("utf-8"))
+    simple = not any(token in plain for token in ("%", "*", "&", "!", "<<:"))
+    raw = yaml.load(data, Loader=_UniqueLoader) if simple else None
+    independent = simple and _independent(raw)
+    if independent and selective:
+        raw.setdefault("testbed", {}).setdefault("name", path.stem)
+        candidate = StaticView(raw, load, data, identity[1])
+    else:
+        candidate = load(str(path))
+    if (str(path.resolve()), _identity(path.read_bytes())) != identity:
+        raise ValueError("inventory changed during load")
+    return candidate, identity if independent else None

@@ -56,8 +56,12 @@ class FakeSession:
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
     for k in list(os.environ):
-        if k.startswith(("ITENTIAL_", "PLATFORM_", "NETBOX_", "CATALYST_", "PYATS_MCP_TESTBED")) or k in (
-            "AUTH_METHOD", "CLIENT_ID", "CLIENT_SECRET",
+        if k.startswith(
+            ("ITENTIAL_", "PLATFORM_", "NETBOX_", "CATALYST_", "PYATS_MCP_TESTBED")
+        ) or k in (
+            "AUTH_METHOD",
+            "CLIENT_ID",
+            "CLIENT_SECRET",
         ):
             monkeypatch.delenv(k, raising=False)
 
@@ -136,10 +140,17 @@ def test_filters_include_exclude_and_list_fields():
         {"name": "c", "tags": ["leaf"], "os": "y"},
     ]
     out = tbb.apply_filters(
-        recs, {"include": [{"field": "tags", "in": ["leaf"]}], "exclude": [{"field": "os", "equals": "y"}]}
+        recs,
+        {
+            "include": [{"field": "tags", "in": ["leaf"]}],
+            "exclude": [{"field": "os", "equals": "y"}],
+        },
     )
     assert [r["name"] for r in out] == ["a"]
-    assert tbb.apply_filters(recs, {"include": [{"field": "name", "regex": "^[bc]$"}]})[0]["name"] == "b"
+    assert (
+        tbb.apply_filters(recs, {"include": [{"field": "name", "regex": "^[bc]$"}]})[0]["name"]
+        == "b"
+    )
     with pytest.raises(tbb.TestbedBuildError):
         tbb.apply_filters(recs, {"include": [{"field": "name"}]})
 
@@ -160,13 +171,19 @@ NODES = [
         },
     },
     {"name": "no-ip", "tags": [], "attributes": {"itential_platform": "ios"}},
-    {"name": "dc1-leaf1", "tags": [], "attributes": {"itential_host": "9.9.9.9", "itential_platform": "ios"}},
+    {
+        "name": "dc1-leaf1",
+        "tags": [],
+        "attributes": {"itential_host": "9.9.9.9", "itential_platform": "ios"},
+    },
 ]
 
 
 def _build(records=NODES, **kw):
     p = tbb.PRESETS["itential_inventory"]
-    return tbb.build_testbed(records, p["mapping"], name="t", credentials=tbb.build_credentials(None, None), **kw)
+    return tbb.build_testbed(
+        records, p["mapping"], name="t", credentials=tbb.build_credentials(None, None), **kw
+    )
 
 
 def test_build_itential_preset_maps_skips_and_never_leaks_secrets():
@@ -182,7 +199,13 @@ def test_build_itential_preset_maps_skips_and_never_leaks_secrets():
 
 
 def test_build_requires_os_or_default():
-    recs = [{"name": "a", "tags": [], "attributes": {"itential_host": "1.1.1.1", "itential_platform": ""}}]
+    recs = [
+        {
+            "name": "a",
+            "tags": [],
+            "attributes": {"itential_host": "1.1.1.1", "itential_platform": ""},
+        }
+    ]
     with pytest.raises(tbb.TestbedBuildError, match="no os/platform"):
         _build(recs)
     tb, _ = _build(recs, default_os="iosxe")
@@ -190,7 +213,13 @@ def test_build_requires_os_or_default():
 
 
 def test_build_unknown_os_warns_and_os_map_fixes():
-    recs = [{"name": "a", "tags": [], "attributes": {"itential_host": "1.1.1.1", "itential_platform": "Foo"}}]
+    recs = [
+        {
+            "name": "a",
+            "tags": [],
+            "attributes": {"itential_host": "1.1.1.1", "itential_platform": "Foo"},
+        }
+    ]
     _, rep = _build(recs)
     assert any("not in the known alias table" in w for w in rep["warnings"])
     tb, rep = _build(recs, os_map={"Foo": "nxos"})
@@ -199,7 +228,11 @@ def test_build_unknown_os_warns_and_os_map_fixes():
 
 def test_build_max_devices_caps():
     recs = [
-        {"name": f"d{i}", "tags": [], "attributes": {"itential_host": f"10.0.0.{i}", "itential_platform": "ios"}}
+        {
+            "name": f"d{i}",
+            "tags": [],
+            "attributes": {"itential_host": f"10.0.0.{i}", "itential_platform": "ios"},
+        }
         for i in range(10)
     ]
     tb, rep = _build(recs, max_devices=3)
@@ -208,8 +241,12 @@ def test_build_max_devices_caps():
 
 def test_netbox_and_catalyst_presets():
     nb = {
-        "name": "sw1", "primary_ip4": {"address": "10.0.0.5/24"}, "platform": {"slug": "nx-os"},
-        "role": {"slug": "access"}, "device_type": {"model": "9300"}, "site": {"slug": "atl"},
+        "name": "sw1",
+        "primary_ip4": {"address": "10.0.0.5/24"},
+        "platform": {"slug": "nx-os"},
+        "role": {"slug": "access"},
+        "device_type": {"model": "9300"},
+        "site": {"slug": "atl"},
         "tags": [{"slug": "lab"}],
     }
     tb, _ = tbb.build_testbed([nb], tbb.PRESETS["netbox"]["mapping"], name="n", credentials={})
@@ -217,7 +254,12 @@ def test_netbox_and_catalyst_presets():
     assert d["os"] == "nxos" and d["model"] == "9300" and d["custom"]["tags"] == ["lab"]
 
     cc = [
-        {"hostname": "c1", "managementIpAddress": "1.1.1.1", "softwareType": "IOS-XE", "platformId": "C9300"},
+        {
+            "hostname": "c1",
+            "managementIpAddress": "1.1.1.1",
+            "softwareType": "IOS-XE",
+            "platformId": "C9300",
+        },
         {"hostname": "wlc", "managementIpAddress": "2.2.2.2", "softwareType": "Cisco Controller"},
     ]
     p = tbb.PRESETS["catalyst_center"]
@@ -227,9 +269,14 @@ def test_netbox_and_catalyst_presets():
 
 
 def test_csv_with_custom_mapping_end_to_end():
-    recs = tbb.extract_records(tbb.parse_payload("host,addr,nos\nr1,10.0.0.1,ios-xe\nr2,10.0.0.2,nx-os\n"), None)
+    recs = tbb.extract_records(
+        tbb.parse_payload("host,addr,nos\nr1,10.0.0.1,ios-xe\nr2,10.0.0.2,nx-os\n"), None
+    )
     tb, rep = tbb.build_testbed(
-        recs, {"name": "host", "ip": "addr", "os": "nos"}, name="csv", credentials=tbb.build_credentials(None, None)
+        recs,
+        {"name": "host", "ip": "addr", "os": "nos"},
+        name="csv",
+        credentials=tbb.build_credentials(None, None),
     )
     assert {n: d["os"] for n, d in tb["devices"].items()} == {"r1": "iosxe", "r2": "nxos"}
     assert rep["os_counts"] == {"iosxe": 1, "nxos": 1}
@@ -254,19 +301,31 @@ def test_credentials_reject_inline_secret_shaped_values(bad):
 
 
 def test_credentials_from_static():
-    static = {"testbed": {"credentials": {"default": {"username": "%ENV{X}", "password": "%ENV{Y}"}}}}
+    static = {
+        "testbed": {"credentials": {"default": {"username": "%ENV{X}", "password": "%ENV{Y}"}}}
+    }
     assert tbb.build_credentials({"from": "static"}, static)["default"]["username"] == "%ENV{X}"
     with pytest.raises(tbb.TestbedBuildError):
         tbb.build_credentials({"from": "static"}, {"testbed": {}})
 
 
 def test_redact():
-    out = tbb.redact({"user": "u", "itential_password": "p", "nested": [{"api_token": "t", "ok": 1}]})
-    assert out == {"user": "u", "itential_password": "<redacted>", "nested": [{"api_token": "<redacted>", "ok": 1}]}
+    out = tbb.redact(
+        {"user": "u", "itential_password": "p", "nested": [{"api_token": "t", "ok": 1}]}
+    )
+    assert out == {
+        "user": "u",
+        "itential_password": "<redacted>",
+        "nested": [{"api_token": "<redacted>", "ok": 1}],
+    }
 
 
 def test_unresolved_env(monkeypatch):
-    raw = {"testbed": {"credentials": {"default": {"username": "%ENV{A_SET}", "password": "%ENV{B_UNSET}"}}}}
+    raw = {
+        "testbed": {
+            "credentials": {"default": {"username": "%ENV{A_SET}", "password": "%ENV{B_UNSET}"}}
+        }
+    }
     monkeypatch.setenv("A_SET", "1")
     monkeypatch.delenv("B_UNSET", raising=False)
     assert tbb.env_refs(raw) == ["A_SET", "B_UNSET"]
@@ -322,8 +381,17 @@ def test_tcp_probe_localhost():
     srv.bind(("127.0.0.1", 0))
     srv.listen(1)
     port = srv.getsockname()[1]
-    raw = {"devices": {"up": {"connections": {"defaults": {"via": "cli"}, "cli": {"ip": "127.0.0.1", "port": port}}},
-                       "down": {"connections": {"cli": {"ip": "127.0.0.1", "port": 1}}}}}
+    raw = {
+        "devices": {
+            "up": {
+                "connections": {
+                    "defaults": {"via": "cli"},
+                    "cli": {"ip": "127.0.0.1", "port": port},
+                }
+            },
+            "down": {"connections": {"cli": {"ip": "127.0.0.1", "port": 1}}},
+        }
+    }
     try:
         res = tbb.tcp_probe(raw, timeout=1)
     finally:
@@ -348,7 +416,9 @@ def _itential_env(monkeypatch, prefix=""):
 def _inv_session(pages):
     def nodes(kw):
         page = kw["params"]["page"]
-        return FakeResp({"status": "Success", "result": {"data": pages[page - 1], "totalPages": len(pages)}})
+        return FakeResp(
+            {"status": "Success", "result": {"data": pages[page - 1], "totalPages": len(pages)}}
+        )
 
     return FakeSession(
         {
@@ -373,7 +443,9 @@ def test_itential_paginates_oauth_and_tags_inventory(monkeypatch):
 
 def test_itential_max_nodes_caps(monkeypatch):
     _itential_env(monkeypatch)
-    sess = _inv_session([[{"name": str(i), "attributes": {}} for i in range(5)], [{"name": "z", "attributes": {}}]])
+    sess = _inv_session(
+        [[{"name": str(i), "attributes": {}} for i in range(5)], [{"name": "z", "attributes": {}}]]
+    )
     recs = tbb.fetch_itential(["i"], None, 3, client=tbb.ItentialClient(session=sess))
     assert len(recs) == 3
 
@@ -427,19 +499,27 @@ def test_rest_host_allowlist(monkeypatch):
         tbb.fetch_rest("file:///etc/passwd", session=FakeSession({}))
     monkeypatch.setenv("PYATS_MCP_TESTBED_SOURCE_HOSTS", "ipam.example.com")
     sess = FakeSession({"ipam.example.com": FakeResp({"items": [{"name": "a"}]})})
-    assert tbb.fetch_rest("https://ipam.example.com/d", records_path="items", session=sess) == [{"name": "a"}]
+    assert tbb.fetch_rest("https://ipam.example.com/d", records_path="items", session=sess) == [
+        {"name": "a"}
+    ]
 
 
 def test_rest_header_secrets_come_from_env_names(monkeypatch):
     monkeypatch.setenv("PYATS_MCP_TESTBED_SOURCE_HOSTS", "ipam.example.com")
     monkeypatch.setenv("IPAM_AUTH", "Token abc")
     sess = FakeSession({"ipam.example.com": FakeResp([{"name": "a"}])})
-    tbb.fetch_rest("https://ipam.example.com/d", headers_env={"Authorization": "IPAM_AUTH"}, session=sess)
+    tbb.fetch_rest(
+        "https://ipam.example.com/d", headers_env={"Authorization": "IPAM_AUTH"}, session=sess
+    )
     assert sess.calls[0][2]["headers"] == {"Authorization": "Token abc"}
     with pytest.raises(tbb.TestbedBuildError, match="not set on the server"):
-        tbb.fetch_rest("https://ipam.example.com/d", headers_env={"Authorization": "NOPE_UNSET"}, session=sess)
+        tbb.fetch_rest(
+            "https://ipam.example.com/d", headers_env={"Authorization": "NOPE_UNSET"}, session=sess
+        )
     with pytest.raises(tbb.TestbedBuildError, match="environment variable NAME"):
-        tbb.fetch_rest("https://ipam.example.com/d", headers_env={"Authorization": "Token abc"}, session=sess)
+        tbb.fetch_rest(
+            "https://ipam.example.com/d", headers_env={"Authorization": "Token abc"}, session=sess
+        )
 
 
 def test_rest_next_url_pagination_refuses_cross_host(monkeypatch):

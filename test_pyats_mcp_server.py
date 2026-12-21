@@ -801,12 +801,14 @@ class TestExecuteHealthInternals(unittest.TestCase):
     def _make_device(self, parse_responses: dict, execute_responses: dict) -> MagicMock:
         dev = _mock_device()
 
-        def _parse(cmd):
+        def _parse(cmd, *, output):
             if cmd in parse_responses:
                 return parse_responses[cmd]
             raise Exception(f"No parser for {cmd}")
 
         def _execute(cmd):
+            if cmd in parse_responses:
+                return "test capture"
             if cmd in execute_responses:
                 return execute_responses[cmd]
             raise Exception(f"No execute for {cmd}")
@@ -858,7 +860,10 @@ class TestExecuteGetNeighborsInternals(unittest.TestCase):
             }
         }
         dev = _mock_device()
-        dev.parse = lambda cmd: cdp_parsed if "cdp" in cmd else (_ for _ in ()).throw(Exception())
+        dev.execute.return_value = "cdp capture"
+        dev.parse = lambda cmd, *, output: (
+            cdp_parsed if "cdp" in cmd else (_ for _ in ()).throw(Exception())
+        )
 
         with patch.object(srv, "_get_device", return_value=dev):
             with patch.object(srv, "_disconnect_device"):
@@ -883,13 +888,16 @@ class TestExecuteGetNeighborsInternals(unittest.TestCase):
             }
         }
 
-        def _parse(cmd):
+        def _parse(cmd, *, output):
             if "lldp" in cmd:
                 return lldp_parsed
             raise Exception("no cdp")
 
         dev = _mock_device()
         dev.parse = _parse
+        dev.execute.side_effect = lambda cmd: (
+            "lldp capture" if "lldp" in cmd else (_ for _ in ()).throw(Exception())
+        )
 
         with patch.object(srv, "_get_device", return_value=dev):
             with patch.object(srv, "_disconnect_device"):
@@ -1352,8 +1360,15 @@ class TestDynamicTestbeds(unittest.TestCase):
 
     def test_inline_accepts_structured_data(self):
         recs = srv._fetch_records(
-            "inline", None, None, [{"h": "r1", "a": "10.0.0.1", "n": "ios"}],
-            None, "auto", None, None, 10,
+            "inline",
+            None,
+            None,
+            [{"h": "r1", "a": "10.0.0.1", "n": "ios"}],
+            None,
+            "auto",
+            None,
+            None,
+            10,
         )
         self.assertEqual(recs[0]["h"], "r1")
 

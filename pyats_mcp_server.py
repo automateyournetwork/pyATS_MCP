@@ -93,7 +93,9 @@ _DYNAMIC_ONLY: bool = os.getenv("PYATS_MCP_DYNAMIC_ONLY", "0") == "1"
 if not TESTBED_PATH or not os.path.exists(TESTBED_PATH):
     if _DYNAMIC_ONLY:
         TESTBED_PATH = ""
-        logger.warning("PYATS_MCP_DYNAMIC_ONLY=1 and no static testbed; build one with pyats_testbed_build")
+        logger.warning(
+            "PYATS_MCP_DYNAMIC_ONLY=1 and no static testbed; build one with pyats_testbed_build"
+        )
     else:
         logger.critical("PYATS_TESTBED_PATH not set or file not found: %s", TESTBED_PATH)
         sys.exit(1)
@@ -168,6 +170,9 @@ _learn_snapshots: Dict[str, Dict[str, Any]] = {}
 # defeating the point of the thread pool.
 # ---------------------------------------------------------------------------
 _STATE_LOCK = threading.Lock()
+_INVENTORY_LOCK = threading.RLock()
+_SELECTIVE = os.getenv("PYATS_MCP_TESTBED_LAZY", "0") == "1"
+_CHANGE_RELOAD = os.getenv("PYATS_MCP_TESTBED_RELOAD", "ttl") == "change"
 
 # ---------------------------------------------------------------------------
 # ANSI / non-printable stripping
@@ -258,20 +263,33 @@ def _active_testbed_path() -> str:
 
 def _load_testbed():
     """Return the active testbed: a dynamic one if activated, else the cached static file."""
-    entry = _dynamic_testbeds.active_entry()
-    if entry is not None:
-        with _STATE_LOCK:
+    # Inventory I/O never holds the shared log/cache mutex. Activation uses
+    # the same lock, so a slow static load cannot publish over an active build.
+    with _INVENTORY_LOCK:
+        entry = _dynamic_testbeds.active_entry()
+        if entry is not None:
             if entry.loaded is None:
                 entry.loaded = loader.load(json.loads(json.dumps(entry.raw)))
             return entry.loaded
-    if not TESTBED_PATH:
-        raise RuntimeError("No active testbed. Build one with pyats_testbed_build and activate it.")
-    with _STATE_LOCK:
-        now = time.time()
-        if _testbed_cache["tb"] is None or (now - _testbed_cache["loaded_at"]) > _TESTBED_CACHE_TTL:
-            _testbed_cache["tb"] = loader.load(TESTBED_PATH)
-            _testbed_cache["loaded_at"] = now
+        if not TESTBED_PATH:
+            raise RuntimeError("No active testbed. Build and activate an inventory first.")
+        now = time.monotonic()
+        if _SELECTIVE or _CHANGE_RELOAD:
+            try:
+                candidate, identity = tbb.static_candidate(
+                    Path(TESTBED_PATH), loader.load, selective=_SELECTIVE, previous=_testbed_cache
+                )
+            except Exception:
+                raise ValueError("Invalid or changed static inventory") from None
+            if candidate is not _testbed_cache["tb"]:
+                _testbed_cache.update(tb=candidate, identity=identity, loaded_at=now)
+        elif _testbed_cache["tb"] is None or now - _testbed_cache["loaded_at"] > _TESTBED_CACHE_TTL:
+            _testbed_cache.update(tb=loader.load(TESTBED_PATH), loaded_at=now)
         return _testbed_cache["tb"]
+
+
+def _descriptions(tb):
+    return tb.descriptions if isinstance(tb, tbb.StaticView) else tb.devices
 
 
 def _get_testbed_connection_args(device) -> Dict[str, Any]:
@@ -528,40 +546,45 @@ def _config_guardrails(config_lines: List[str]) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
-def _execute_show_command(device_name: str, command: str) -> Dict[str, Any]:
-    """
-    Execute *command* on *device_name*.
+def _read_once(device, command: str, *, parse=True) -> Dict[str, Any]:
+    """Capture exactly once. Genie may issue a new read for falsey output."""
+    raw = device.execute(command)
+    if not isinstance(raw, str) or not raw.strip():
+        reason = "EmptyOutput" if not raw else "NonTextOutput"
+    elif parse:
+        try:
+            return {"parsed": True, "output": device.parse(command, output=raw)}
+        except Exception as exc:
+            # Genie exception messages can contain full device responses.
+            reason = type(exc).__name__[:80]
+    else:
+        reason = "ParserUnavailable"
+    return {
+        "parsed": False,
+        "parse_error": reason,
+        "output": clean_output(raw) if isinstance(raw, str) else raw,
+    }
 
-    Tries Genie structured parsing first; falls back to raw string output if
-    no parser exists or parsing fails.
-    """
+
+def _execute_show_command(device_name: str, command: str) -> Dict[str, Any]:
+    """One connection attempt and one capture. Never reissue on parse failure."""
     device = None
     try:
         device = _get_device(device_name)
-        try:
-            logger.info("Parsing '%s' on %s", command, device_name)
-            return {
-                "status": "completed",
-                "device": device_name,
-                "command": command,
-                "output": device.parse(command),
-                "parsed": True,
-            }
-        except Exception as exc:
-            logger.warning(
-                "Parse failed for '%s' on %s (%s) — using raw output", command, device_name, exc
-            )
-            raw = device.execute(command)
-            return {
-                "status": "completed",
-                "device": device_name,
-                "command": command,
-                "output": clean_output(raw) if isinstance(raw, str) else raw,
-                "parsed": False,
-            }
+        return {
+            "status": "completed",
+            "device": device_name,
+            "command": command,
+            **_read_once(device, command),
+        }
     except Exception as exc:
-        logger.error("_execute_show_command failed: %s", exc, exc_info=True)
-        return {"status": "error", "device": device_name, "command": command, "error": str(exc)}
+        return {
+            "status": "error",
+            "device": device_name,
+            "command": command,
+            "error": type(exc).__name__,
+            "outcome_unknown": device is not None,
+        }
     finally:
         _disconnect_device(device)
 
@@ -648,15 +671,11 @@ def _execute_health(device_name: str) -> Dict[str, Any]:
             """Try each command in *cmds*; store parsed or raw result under *key*."""
             for cmd in cmds:
                 try:
-                    snap[key] = device.parse(cmd)
-                    return
-                except Exception as e:
-                    logger.debug("Parse failed for %r on %s: %s", cmd, device_name, e)
-                try:
-                    snap[f"{key}_raw"] = clean_output(device.execute(cmd))
-                    return
-                except Exception as e:
-                    logger.debug("Execute failed for %r on %s: %s", cmd, device_name, e)
+                    result = _read_once(device, cmd)
+                except Exception:
+                    continue
+                snap[key if result["parsed"] else f"{key}_raw"] = result["output"]
+                return
 
         _collect(["show version", "show platform"], "version")
         _collect(["show interfaces summary", "show ip interface brief"], "interfaces")
@@ -743,7 +762,21 @@ def _execute_get_neighbors(device_name: str) -> Dict[str, Any]:
         ]
         for cmd, proto in cmds:
             try:
-                parsed = device.parse(cmd)
+                result = _read_once(device, cmd)
+            except Exception:
+                continue
+            if not result["parsed"]:
+                return {
+                    "status": "completed",
+                    "device": device_name,
+                    "protocol": proto,
+                    "neighbors": [],
+                    "raw_output": result["output"],
+                    "parsed": False,
+                    "parse_error": result["parse_error"],
+                }
+            try:
+                parsed = result["output"]
                 neighbors = [
                     {
                         "neighbor": e.get("device_id") or e.get("system_name") or str(idx),
@@ -764,20 +797,8 @@ def _execute_get_neighbors(device_name: str) -> Dict[str, Any]:
                     "neighbors": neighbors,
                     "raw_parsed": parsed,
                 }
-            except Exception:
-                # Parser failed — try raw, return immediately with empty neighbors list
-                try:
-                    raw = clean_output(device.execute(cmd))
-                    return {
-                        "status": "completed",
-                        "device": device_name,
-                        "protocol": proto,
-                        "neighbors": [],
-                        "raw_output": raw,
-                        "parsed": False,
-                    }
-                except Exception:
-                    continue  # Try the next protocol
+            except (AttributeError, TypeError):
+                continue
 
         return {
             "status": "error",
@@ -804,7 +825,15 @@ def _execute_find_interface_by_ip(device_name: str, ip_address: str) -> Dict[str
 
         for cmd in ("show ip interface brief", "show interfaces"):
             try:
-                parsed = device.parse(cmd)
+                result = _read_once(device, cmd)
+                if not result["parsed"]:
+                    for line in result["output"].splitlines():
+                        if ip_address in line:
+                            matches.append({"device": device_name, "line": line.strip()})
+                    if matches:
+                        break
+                    continue
+                parsed = result["output"]
                 for intf, data in parsed.get("interface", {}).items():
                     addr = data.get("ip_address") or data.get("ipv4", {})
                     if isinstance(addr, dict):
@@ -818,15 +847,7 @@ def _execute_find_interface_by_ip(device_name: str, ip_address: str) -> Dict[str
                 if matches:
                     break
             except Exception:
-                try:
-                    raw = clean_output(device.execute(cmd))
-                    for line in raw.splitlines():
-                        if ip_address in line:
-                            matches.append({"device": device_name, "line": line.strip()})
-                    if matches:
-                        break
-                except Exception:
-                    continue
+                continue
 
         return {
             "status": "completed",
@@ -1126,7 +1147,7 @@ async def pyats_list_devices() -> str:
                 "platform": getattr(dev, "platform", None),
                 "connections": list(getattr(dev, "connections", {}).keys()),
             }
-            for name, dev in tb.devices.items()
+            for name, dev in _descriptions(tb).items()
         }
         _log_op("pyats_list_devices", None, "list", "completed")
         return json.dumps({"status": "completed", "devices": devices}, indent=2)
@@ -1170,7 +1191,7 @@ async def pyats_search_devices(query: str, min_score: float = 0.4) -> str:
         q_tokens = set(re.split(r"[\s\-_./]+", q))
         results = []
 
-        for name, dev in tb.devices.items():
+        for name, dev in _descriptions(tb).items():
             name_lower = name.lower()
             if q in name_lower:
                 score = 1.0
@@ -1221,10 +1242,10 @@ async def pyats_run_show_command(
       For 'show logging' use pyats_show_logging.
 
     RETRY BEHAVIOUR:
-      Each attempt runs independently with its own timeout.  On failure the
+      A connection failure before dispatch may be retried. On failure the
       tool waits 2 seconds before retrying.  As soon as one attempt succeeds
       it returns immediately.  The final response includes "attempts_made"
-      when all attempts were exhausted.
+      when all attempts were exhausted. Unknown outcomes are never retried.
 
     Args:
         device_name: Exact device name (use pyats_search_devices if unsure).
@@ -1250,6 +1271,8 @@ async def pyats_run_show_command(
                     last["attempt"] = attempt
                 _log_op("pyats_run_show_command", device_name, command, "completed")
                 return json.dumps(last, indent=2)
+            if last.get("outcome_unknown"):
+                break
             logger.warning(
                 "Attempt %d/%d failed for '%s' on %s: %s",
                 attempt,
@@ -1267,7 +1290,12 @@ async def pyats_run_show_command(
                 command,
                 device_name,
             )
-            last = {"status": "error", "error": f"Timed out after {timeout}s."}
+            last = {
+                "status": "error",
+                "error": f"Timed out after {timeout}s.",
+                "outcome_unknown": True,
+            }
+            break
         except Exception as exc:
             logger.error("Attempt %d/%d error: %s", attempt, retries, exc, exc_info=True)
             last = {"status": "error", "error": str(exc)}
@@ -1275,7 +1303,7 @@ async def pyats_run_show_command(
         if attempt < retries:
             await asyncio.sleep(2)
 
-    last["attempts_made"] = retries
+    last["attempts_made"] = attempt
     _log_op("pyats_run_show_command", device_name, command, "error", last.get("error"))
     return json.dumps(last, indent=2)
 
@@ -1737,22 +1765,7 @@ async def pyats_ping_from_network_device(device_name: str, command: str) -> str:
                 device.enable()
             except Exception as exc:
                 logger.warning("Could not enable %s: %s", name, exc)
-            try:
-                return {
-                    "status": "completed",
-                    "device": name,
-                    "command": c,
-                    "output": device.parse(c),
-                    "parsed": True,
-                }
-            except Exception:
-                return {
-                    "status": "completed",
-                    "device": name,
-                    "command": c,
-                    "output": clean_output(device.execute(c)),
-                    "parsed": False,
-                }
+            return {"status": "completed", "device": name, "command": c, **_read_once(device, c)}
         except Exception as exc:
             return {"status": "error", "device": name, "command": c, "error": str(exc)}
         finally:
@@ -1921,13 +1934,10 @@ async def pyats_run_linux_command(device_name: str, command: str) -> str:
             # Wrap piped/redirected commands for shell execution
             exec_cmd = f'sh -c "{cmd}"' if (">" in cmd or "|" in cmd) else cmd
             try:
-                output = (
-                    device.parse(exec_cmd)
-                    if get_parser(exec_cmd, device)
-                    else device.execute(exec_cmd)
-                )
+                parse = bool(get_parser(exec_cmd, device))
             except Exception:
-                output = device.execute(exec_cmd)
+                parse = False
+            output = _read_once(device, exec_cmd, parse=parse)["output"]
             return {
                 "status": "completed",
                 "device": name,
@@ -3221,11 +3231,21 @@ async def pyats_get_operation_log(
 # pass through tool arguments or results.
 # ===========================================================================
 
-_RO = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
-_RO_REMOTE = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
-_BUILD = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
-_STATEFUL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
-_DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+_RO = ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+)
+_RO_REMOTE = ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True
+)
+_BUILD = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True
+)
+_STATEFUL = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False
+)
+_DELETE = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
+)
 
 
 def _static_raw() -> Dict[str, Any]:
@@ -3237,11 +3257,14 @@ def _static_raw() -> Dict[str, Any]:
 
 def _set_active_testbed(name: Optional[str]) -> None:
     """Switch the active testbed and drop connections that belonged to the old one."""
-    _dynamic_testbeds.activate(name)
-    with _STATE_LOCK:
-        stale = list(_conn_cache.values())
-        _conn_cache.clear()
-        _testbed_cache["tb"] = None
+    with _INVENTORY_LOCK:
+        _dynamic_testbeds.activate(name)
+        _testbed_cache.update(tb=None, identity=None)
+        with _STATE_LOCK:
+            stale = list(_conn_cache.values())
+            _conn_cache.clear()
+            _config_snapshots.clear()
+            _learn_snapshots.clear()
     for entry in stale:
         dev = entry.get("device")
         try:
@@ -3256,7 +3279,9 @@ def _device_rows(raw: Dict[str, Any], offset: int, limit: int) -> List[Dict[str,
     for name in list(raw.get("devices", {}))[offset : offset + limit]:
         dev = raw["devices"][name]
         conns = dev.get("connections") or {}
-        via = (conns.get("defaults") or {}).get("via") or next((k for k in conns if k != "defaults"), None)
+        via = (conns.get("defaults") or {}).get("via") or next(
+            (k for k in conns if k != "defaults"), None
+        )
         c = conns.get(via) or {}
         rows.append(
             {
@@ -3303,7 +3328,8 @@ def _fetch_records(
         invs = [inventory] if isinstance(inventory, str) else list(inventory or [])
         if not invs:
             raise tbb.TestbedBuildError(
-                "inventory is required for source='itential_inventory'; call pyats_testbed_source_inventories to list them"
+                "inventory is required for source='itential_inventory'; "
+                "call pyats_testbed_source_inventories to list them"
             )
         return tbb.fetch_itential(invs, profile, max_devices)
     if source == "catalyst_center":
@@ -3319,8 +3345,12 @@ def _fetch_records(
     if source == "file":
         if not file_path:
             raise tbb.TestbedBuildError("file_path is required for source='file'")
-        dirs = tbb.allowed_dirs([ARTIFACTS_DIR] + ([Path(TESTBED_PATH).parent] if TESTBED_PATH else []))
-        return tbb.extract_records(tbb.parse_payload(tbb.read_source_file(file_path, dirs), fmt), records_path)
+        dirs = tbb.allowed_dirs(
+            [ARTIFACTS_DIR] + ([Path(TESTBED_PATH).parent] if TESTBED_PATH else [])
+        )
+        return tbb.extract_records(
+            tbb.parse_payload(tbb.read_source_file(file_path, dirs), fmt), records_path
+        )
     if source == "rest":
         r = dict(rest or {})
         if not r.get("url"):
@@ -3335,7 +3365,8 @@ def _fetch_records(
             verify_tls=bool(r.get("verify_tls", True)),
         )
     raise tbb.TestbedBuildError(
-        f"unknown source {source!r}; use itential_inventory, netbox, nautobot, catalyst_center, inline, file or rest"
+        f"unknown source {source!r}; use itential_inventory, netbox, nautobot, "
+        "catalyst_center, inline, file or rest"
     )
 
 
@@ -3357,7 +3388,11 @@ async def pyats_testbed_sources() -> str:
     try:
         e = os.environ
         profiles = sorted(
-            {m.group(1).lower() for k in e if (m := re.match(r"^ITENTIAL_([A-Z0-9_]+)_URL$", k)) and e[k]}
+            {
+                m.group(1).lower()
+                for k in e
+                if (m := re.match(r"^ITENTIAL_([A-Z0-9_]+)_URL$", k)) and e[k]
+            }
         )
         active = _dynamic_testbeds.active_name or ("static" if TESTBED_PATH else "none")
         payload = {
@@ -3372,10 +3407,15 @@ async def pyats_testbed_sources() -> str:
                 "netbox": {"configured": bool(e.get("NETBOX_URL") and e.get("NETBOX_TOKEN"))},
                 "nautobot": {"configured": bool(e.get("NAUTOBOT_URL") and e.get("NAUTOBOT_TOKEN"))},
                 "catalyst_center": {
-                    "configured": bool(e.get("CATALYST_CENTER_URL") and e.get("CATALYST_CENTER_USERNAME"))
+                    "configured": bool(
+                        e.get("CATALYST_CENTER_URL") and e.get("CATALYST_CENTER_USERNAME")
+                    )
                 },
                 "inline": {"configured": True, "formats": ["csv", "json", "yaml", "xml"]},
-                "file": {"configured": True, "allowed_dirs": [str(p) for p in tbb.allowed_dirs([ARTIFACTS_DIR])]},
+                "file": {
+                    "configured": True,
+                    "allowed_dirs": [str(p) for p in tbb.allowed_dirs([ARTIFACTS_DIR])],
+                },
                 "rest": {"configured": True, "allowed_hosts": sorted(tbb.allowed_hosts())},
             },
             "itential_profiles": profiles,
@@ -3515,15 +3555,19 @@ async def pyats_testbed_build(
         max_devices = max(1, min(int(max_devices), 20000))
         preset_name = preset or (source if source in tbb.PRESETS else "generic")
         if preset_name not in tbb.PRESETS:
-            raise tbb.TestbedBuildError(f"unknown preset {preset_name!r}; choose from {sorted(tbb.PRESETS)}")
+            raise tbb.TestbedBuildError(
+                f"unknown preset {preset_name!r}; choose from {sorted(tbb.PRESETS)}"
+            )
         pre = tbb.PRESETS[preset_name]
 
         merged_map = {**pre["mapping"], **(mapping or {})}
         if mapping and "custom" in mapping and "custom" in pre["mapping"]:
             merged_map["custom"] = {**pre["mapping"]["custom"], **mapping["custom"]}
         flt: Dict[str, Any] = {
-            "include": list((pre.get("filters") or {}).get("include", [])) + list((filters or {}).get("include", [])),
-            "exclude": list((pre.get("filters") or {}).get("exclude", [])) + list((filters or {}).get("exclude", [])),
+            "include": list((pre.get("filters") or {}).get("include", []))
+            + list((filters or {}).get("include", [])),
+            "exclude": list((pre.get("filters") or {}).get("exclude", []))
+            + list((filters or {}).get("exclude", [])),
         }
         if tags:
             flt["include"].append({"field": "tags", "in": list(tags)})
@@ -3543,7 +3587,9 @@ async def pyats_testbed_build(
         total_fetched = len(records)
         records = tbb.apply_filters(records, flt)
         if not records:
-            raise tbb.TestbedBuildError(f"{total_fetched} record(s) fetched but none passed the filters")
+            raise tbb.TestbedBuildError(
+                f"{total_fetched} record(s) fetched but none passed the filters"
+            )
 
         needs_static = (credentials or {}).get("from") == "static" or merge_with == "static"
         static_raw = _static_raw() if needs_static else None
@@ -3567,7 +3613,12 @@ async def pyats_testbed_build(
             report["merged_with"] = merge_with
             report["name_clashes_kept_from_base"] = clashes[:20]
 
-        src_meta = {"source": source, "preset": preset_name, "inventory": inventory, "profile": profile}
+        src_meta = {
+            "source": source,
+            "preset": preset_name,
+            "inventory": inventory,
+            "profile": profile,
+        }
         if not dry_run:
             entry = _dynamic_testbeds.put(name, raw, src_meta)
             if activate:
@@ -3591,7 +3642,9 @@ async def pyats_testbed_build(
                 "report": {**report, "warnings": warnings},
                 "unresolved_env": unresolved,
                 "sample_devices": _device_rows(raw, 0, 5),
-                "next_steps": (["pyats_testbed_activate(name)"] if not (activate or dry_run) else [])
+                "next_steps": (
+                    ["pyats_testbed_activate(name)"] if not (activate or dry_run) else []
+                )
                 + ["pyats_testbed_validate(name, check_reachability=True)"],
             },
             indent=2,
@@ -3601,7 +3654,13 @@ async def pyats_testbed_build(
     except Exception as exc:
         logger.error("%s failed: %s", tool, exc, exc_info=True)
         return json.dumps(
-            _err(tool, None, source, f"{type(exc).__name__}: {exc}", "Check the source configuration on the server."),
+            _err(
+                tool,
+                None,
+                source,
+                f"{type(exc).__name__}: {exc}",
+                "Check the source configuration on the server.",
+            ),
             indent=2,
         )
 
@@ -3639,7 +3698,10 @@ async def pyats_testbed_get(
         if device:
             if device not in raw["devices"]:
                 raise tbb.TestbedBuildError(f"device {device!r} not in testbed {name!r}")
-            return json.dumps({"status": "completed", "device": device, "definition": raw["devices"][device]}, indent=2)
+            return json.dumps(
+                {"status": "completed", "device": device, "definition": raw["devices"][device]},
+                indent=2,
+            )
         limit = max(1, min(int(limit), 200))
         offset = max(0, int(offset))
         if as_yaml:
@@ -3694,19 +3756,23 @@ async def pyats_testbed_activate(name: str) -> str:
 
 @mcp.tool(annotations=_DELETE)
 async def pyats_testbed_delete(name: str) -> str:
-    """Delete an in-memory dynamic testbed (and its materialized file, if any). If it was active, the static testbed becomes active again."""
+    """Delete a dynamic testbed and its file. If active, restore the static testbed."""
     try:
         was_active = _dynamic_testbeds.active_name == name
         if was_active:
             _set_active_testbed(None)
         _dynamic_testbeds.delete(name)
         _log_op("pyats_testbed_delete", None, name, "completed")
-        return json.dumps({"status": "completed", "deleted": name, "reverted_to_static": was_active}, indent=2)
+        return json.dumps(
+            {"status": "completed", "deleted": name, "reverted_to_static": was_active}, indent=2
+        )
     except Exception as exc:
         return json.dumps(_err("pyats_testbed_delete", None, name, str(exc)), indent=2)
 
 
-def _validate_testbed(name: str, devices: Optional[List[str]], check_reachability: bool) -> Dict[str, Any]:
+def _validate_testbed(
+    name: str, devices: Optional[List[str]], check_reachability: bool
+) -> Dict[str, Any]:
     entry = _dynamic_testbeds.get(name)
     raw = entry.raw
     result: Dict[str, Any] = {"status": "completed", "name": name, "devices": len(raw["devices"])}
@@ -3742,7 +3808,9 @@ async def pyats_testbed_validate(
         return json.dumps(_err("pyats_testbed_validate", None, name, str(exc)), indent=2)
     except Exception as exc:
         logger.error("pyats_testbed_validate failed: %s", exc, exc_info=True)
-        return json.dumps(_err("pyats_testbed_validate", None, name, f"{type(exc).__name__}: {exc}"), indent=2)
+        return json.dumps(
+            _err("pyats_testbed_validate", None, name, f"{type(exc).__name__}: {exc}"), indent=2
+        )
 
 
 # ---------------------------------------------------------------------------
