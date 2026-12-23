@@ -343,7 +343,7 @@ def test_annotations():
 
 
 GENIE_CHECK = r'''
-import json, sys
+import json, re, sys
 import pyats_mcp_server as srv
 from genie.libs.parser.iosxe.show_cable import ShowCableDiagnosticsTdrInt as Tdr
 
@@ -360,9 +360,12 @@ def verdict(cells):
     return srv._summarize_tdr(Tdr(device=None).cli(interface="gi1/0/37", output=table(cells)))
 
 commands = {(r["command"], r["os"]) for r in srv._load_parser_index()}
+# Genie lists some commands as templates, e.g. "... switch {switch_num} {feature}".
+templates = [re.compile(re.sub(r"\\{\w+\\}", r"\\S+", re.escape(name)))
+             for name, os_name in commands if os_name == "iosxe" and "{" in name
+             and not name.startswith("show {")]
 missing = [c for group in srv._BUNDLES.values() for c in group
-           if (c, "iosxe") not in commands
-           and (c.replace(" switch active ", " switch {mode} "), "iosxe") not in commands]
+           if (c, "iosxe") not in commands and not any(t.fullmatch(c) for t in templates)]
 top = srv._search_parsers("cable tdr", "iosxe", None, 5, True)["matches"]
 print(json.dumps({
     "missing": missing, "count": len(commands), "top": [m["command"] for m in top],

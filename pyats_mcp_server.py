@@ -4366,6 +4366,14 @@ _BUNDLES: Dict[str, List[str]] = {
         "show redundancy",
         "show diagnostic post",
     ],
+    "platform_health": [
+        "show environment all",
+        "show environment power all",
+        "show environment fan",
+        "show platform software status control-processor brief",
+        "show logging onboard switch active uptime",
+        "show logging onboard switch active temperature",
+    ],
     "capacity": [
         "show processes cpu sorted",
         "show processes memory sorted",
@@ -4443,6 +4451,9 @@ async def pyats_diagnostic_bundle(
       interface        one port: state, errors, optics, PoE (needs interface)
       layer2           spanning tree, port-channels, trunks, err-disabled ports
       hardware         power, fans, temperature, inventory, stack, POST
+      platform_health  power, fans, sensors, CPU and memory, reset and
+                       temperature history (Catalyst switches). Compare the
+                       power sources: a parser can omit a supply with no input
       capacity         CPU, memory, platform resources, TCAM
       access_security  802.1X/MAB sessions, device tracking, MACsec
 
