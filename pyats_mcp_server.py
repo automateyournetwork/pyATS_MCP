@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import inspect
+import ipaddress
 import json
 import logging
 import os
@@ -32,6 +33,7 @@ import re
 import secrets
 import shutil
 import string
+import struct
 import subprocess
 import sys
 import textwrap
@@ -3531,9 +3533,205 @@ _STATEFUL = ToolAnnotations(
 _DELETE = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
 )
+_CAPTURE = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True
+)
 _CHANGE_REMOTE = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True
 )
+
+
+# ===========================================================================
+# PACKET CAPTURE ON THE DEVICE (IOS XE Embedded Packet Capture)
+#
+# The device keeps a small capture in memory. It is read back as text and
+# turned into a pcap here, so no file server or device flash is needed.
+# ===========================================================================
+_PCAP_DIR = Path(
+    os.environ.get("PYATS_MCP_PCAP_DIR") or Path.home() / ".pyats-mcp" / "pcap"
+).expanduser()
+_CAPTURE_POLL_SECONDS = 2.0
+_CAPTURE_PROTOCOLS = {"tcp", "udp", "icmp"}
+_HEX_ROW = re.compile(r"^([0-9a-f]{4,8})  ((?:[0-9a-f]{2} )*[0-9a-f]{2})(?:\s{2,}.*)?$")
+_BRIEF_ROW = re.compile(r"^\s*(\d+)\s+(\d+\.\d+)\s+(\S.*?)\s*$")
+
+
+def _parse_hex_dump(text: str) -> List[bytes]:
+    """Return the packets in 'show monitor capture <name> buffer dump'."""
+    packets: List[bytearray] = []
+    for line in text.splitlines():
+        row = _HEX_ROW.match(line.rstrip())
+        if not row:
+            continue
+        offset = int(row[1], 16)
+        if offset == 0:
+            packets.append(bytearray())
+        if not packets or len(packets[-1]) != offset:
+            raise ValueError("The packet dump is incomplete or out of order.")
+        packets[-1] += bytes.fromhex(row[2])
+    return [bytes(p) for p in packets]
+
+
+def _write_pcap(
+    path: Path, packets: List[bytes], offsets: List[float], sizes: List[int], start: float
+) -> None:
+    """Write a private pcap file with microsecond timestamps (Ethernet)."""
+    data = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+    for packet, offset, size in zip(packets, offsets, sizes):
+        micros = round((start + offset) * 1_000_000)
+        kept = len(packet)
+        head = (micros // 1_000_000, micros % 1_000_000, kept, max(kept, size))
+        data += struct.pack("<IIII", *head) + packet
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
+        handle.write(data)
+
+
+def _capture_match(protocol: str, source: str, destination: str) -> str:
+    """Build the device's one-way match, or raise ValueError."""
+    if (protocol, source, destination) == ("any", "any", "any"):
+        return "any"
+    if protocol != "any" and protocol not in _CAPTURE_PROTOCOLS:
+        raise ValueError("protocol must be any, tcp, udp or icmp.")
+    ends = []
+    for value in (source, destination):
+        ends.append("any" if value == "any" else f"host {ipaddress.IPv4Address(value)}")
+    kind = "" if protocol == "any" else f"protocol {protocol} "
+    return f"ipv4 {kind}{ends[0]} {ends[1]}"
+
+
+def _execute_capture(
+    device_name: str, where: str, match: str, direction: str, seconds: int, count: int, size: int
+) -> Dict[str, Any]:
+    name = f"MCP{secrets.token_hex(2)}"
+    base = {"device": device_name, "interface": where, "match": match, "direction": direction}
+    device, defined = None, False
+
+    def run(command: str) -> str:
+        return clean_output(str(_read_cli(device, command)))
+
+    try:
+        device = _get_device(device_name)
+        if getattr(device, "os", None) != "iosxe":
+            return {**base, "status": "error", "error": "Packet capture needs IOS XE."}
+        _enable(device)
+        source = where if where == "control-plane" else f"interface {where}"
+        defined = True
+        reply = run(
+            f"monitor capture {name} {source} {direction} match {match} "
+            f"limit duration {seconds} packets {count} packet-len {size}"
+        )
+        if not reply.strip():
+            reply = run(f"monitor capture {name} buffer size 1")
+        if not reply.strip():
+            started = time.time()
+            reply = run(f"monitor capture {name} start")
+        if "Started capture point" not in reply:
+            return {**base, "status": "error", "error": f"The device refused: {reply[:300]}"}
+        deadline = time.monotonic() + seconds + 15
+        while not re.search(r"Status\s*:\s*Inactive", run(f"show monitor capture {name}")):
+            if time.monotonic() > deadline:
+                run(f"monitor capture {name} stop")
+                break
+            time.sleep(_CAPTURE_POLL_SECONDS)
+
+        brief = [
+            row
+            for row in map(
+                _BRIEF_ROW.match, run(f"show monitor capture {name} buffer brief").splitlines()
+            )
+            if row
+        ]
+        packets = _parse_hex_dump(run(f"show monitor capture {name} buffer dump"))
+        result = {**base, "status": "completed", "packets": len(packets)}
+        result["stopped_by"] = "packet limit" if len(packets) >= count else "time limit"
+        if not packets:
+            return {**result, "note": "No packet matched. This does not prove that none was sent."}
+        timed = len(brief) == len(packets)
+        offsets = [float(row[2]) for row in brief] if timed else [0.0] * len(packets)
+        # "A -> B CDP 328 ...": 328 is the size on the wire, also for a shortened packet.
+        found = [re.search(r"-> +\S+ +\S+ +(\d+)\b", row[3]) for row in brief]
+        sizes = [int(m[1]) if m else 0 for m in found] if timed else [0] * len(packets)
+        path = _PCAP_DIR / f"{device_name}-{time.strftime('%Y%m%dT%H%M%S')}-{name}.pcap"
+        _write_pcap(path, packets, offsets, sizes, started)
+        return {
+            **result,
+            "pcap": str(path),
+            "timestamps": "approximate start, exact spacing" if timed else "not available",
+            "packet_bytes_kept": size,
+            "summary": [f"{row[2]} {row[3]}"[:200] for row in brief[:50]],
+        }
+    except Exception as exc:
+        return {**base, "status": "error", "error": f"{type(exc).__name__}: {exc}"[:300]}
+    finally:
+        if defined:
+            try:
+                run(f"no monitor capture {name}")
+            except Exception:
+                logger.warning("Capture %s may still be defined on %s", name, device_name)
+        _disconnect_device(device)
+
+
+@_tool(annotations=_CAPTURE)
+async def pyats_packet_capture(
+    device_name: str,
+    interface: str,
+    seconds: int = 10,
+    max_packets: int = 50,
+    protocol: str = "any",
+    source: str = "any",
+    destination: str = "any",
+    direction: str = "both",
+    packet_bytes: int = 128,
+) -> str:
+    """
+    Capture a few packets on one IOS XE port, or to and from its CPU, as a pcap.
+
+    WHEN TO USE:
+      You need to see whether packets arrive, leave, or reach the CPU. The
+      capture is small, stops by itself and is removed afterwards. It is not
+      written to the device's config or flash.
+
+    SAFETY:
+      Packets can contain personal data and passwords. Get approval for the
+      port and purpose first, and keep packet_bytes low. On a busy port, use a
+      filter: without one, the limit is reached within milliseconds.
+
+    Args:
+        device_name:  Exact device name.
+        interface:    One physical port such as 'Gi1/0/1', or 'control-plane'
+                      (traffic to and from the CPU). On a Catalyst 9300 the
+                      control plane does not show the management port's traffic.
+        seconds:      1 to 60.
+        max_packets:  1 to 500.
+        protocol:     any, tcp, udp or icmp.
+        source:       'any' or one IPv4 address.
+        destination:  'any' or one IPv4 address. The filter is ONE-WAY: replies
+                      need a second capture with the addresses swapped.
+        direction:    both, in or out.
+        packet_bytes: Bytes kept per packet, 64 to 1518 (default 128, headers).
+
+    Returns:
+        { "status": "completed", "packets": 14, "stopped_by": "time limit",
+          "pcap": "/path/file.pcap", "summary": ["0.523 A -> B STP ..."] }
+    """
+    tool = "pyats_packet_capture"
+    where = "control-plane" if interface == "control-plane" else _physical_port(interface)
+    try:
+        match = _capture_match(protocol, source, destination)
+        if where is None:
+            raise ValueError("interface must be one physical port or 'control-plane'.")
+        if direction not in ("both", "in", "out"):
+            raise ValueError("direction must be both, in or out.")
+        if not (1 <= seconds <= 60 and 1 <= max_packets <= 500 and 64 <= packet_bytes <= 1518):
+            raise ValueError("Limits: 1-60 seconds, 1-500 packets, 64-1518 bytes.")
+    except ValueError as exc:
+        return json.dumps(_err(tool, device_name, interface, str(exc)), indent=2)
+    result = await _run_in_executor(
+        _execute_capture, device_name, where, match, direction, seconds, max_packets, packet_bytes
+    )
+    _log_op(tool, device_name, f"capture {where} {match}", result["status"], result.get("error"))
+    return json.dumps(result, indent=2)
 
 
 # ===========================================================================
