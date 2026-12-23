@@ -4499,6 +4499,14 @@ _BUNDLES: Dict[str, List[str]] = {
         "show license status",
         "show license authorization",
     ],
+    "eem": [
+        "show event manager policy registered",
+        "show event manager history events",
+        "show event manager statistics policy",
+        "show event manager policy active",
+        "show event manager policy pending",
+        "show event manager environment all",
+    ],
     "capacity": [
         "show processes cpu sorted",
         "show processes memory sorted",
@@ -4586,6 +4594,8 @@ async def pyats_diagnostic_bundle(
       licensing        licenses in use, enforcement, transport and reporting
                        deadlines. "IN USE" does not mean reporting is current:
                        compare the deadline with the device clock
+      eem              Embedded Event Manager policies, run history,
+                       statistics, running and queued jobs, and variables
       capacity         CPU, memory, platform resources, TCAM
       access_security  802.1X/MAB sessions, device tracking, MACsec
 
