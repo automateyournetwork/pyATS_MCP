@@ -49,6 +49,7 @@ import yaml
 from dotenv import load_dotenv
 from genie.libs.parser.utils import get_parser
 from genie.utils.diff import Diff
+from lxml import etree
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
@@ -3530,6 +3531,362 @@ _STATEFUL = ToolAnnotations(
 _DELETE = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
 )
+_CHANGE_REMOTE = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True
+)
+
+
+# ===========================================================================
+# NETCONF TOOLS
+#
+# Changes go through the candidate datastore and a confirmed commit with a
+# persist ID (RFC 6241 section 8.4). The device itself undoes the change
+# unless it is confirmed in time, so a change that cuts off access is
+# recovered. The ID lets a later call, or another process, finish it.
+# ===========================================================================
+_NETCONF_NS = "{urn:ietf:params:xml:ns:netconf:base:1.0}"
+_YANG_KEYS = {"name", "id", "number", "index", "key"}
+_NETCONF_MAX_CHARS = 100_000
+
+
+def _xml_elements(text: str, wrapper: str) -> List[Any]:
+    """Parse *text*, without its optional <wrapper>, and return the top-level elements."""
+    if re.search(r"<!(DOCTYPE|ENTITY)", text or "", re.IGNORECASE):
+        raise ValueError("DTDs and entities are not allowed.")
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, remove_blank_text=True)
+    # Declare "nc" so that callers can write nc:operation="remove".
+    opening = f'<{wrapper} xmlns:nc="{_NETCONF_NS[1:-1]}">'
+    root = etree.fromstring(f"{opening}{(text or '').strip()}</{wrapper}>".encode(), parser)
+    tops = [e for e in root if isinstance(e.tag, str)]
+    if len(tops) == 1 and etree.QName(tops[0]).localname == wrapper:
+        tops = [e for e in tops[0] if isinstance(e.tag, str)]
+    if not tops:
+        raise ValueError(f"The {wrapper} has no XML elements.")
+    if any(not etree.QName(e).namespace for e in tops):
+        raise ValueError("Each top-level element needs its YANG namespace (xmlns).")
+    return tops
+
+
+def _netconf_guardrails(tops: List[Any]) -> Optional[str]:
+    """Refuse operations that replace or remove whole sections of the configuration."""
+    for top in tops:
+        for element in top.iter():
+            operation = element.get(f"{_NETCONF_NS}operation")
+            depth = len(list(element.iterancestors())) - len(list(top.iterancestors()))
+            if operation == "replace":
+                return "operation='replace' is not allowed. Merge or remove single items."
+            if operation in ("delete", "remove") and depth < 2:
+                name = etree.QName(element).localname
+                return f"Removing the whole <{name}> section is not allowed."
+    return None
+
+
+def _netconf_wrap(tops: List[Any], wrapper: str) -> Any:
+    root = etree.Element(f"{_NETCONF_NS}{wrapper}")
+    root.extend(tops)
+    return root
+
+
+def _netconf_leaves(root: Any) -> List[str]:
+    """Flatten a config to 'path = value' lines, so that a diff shows where each value is."""
+    lines: List[str] = []
+
+    def walk(element: Any, path: str) -> None:
+        children = [c for c in element if isinstance(c.tag, str)]
+        if not children:
+            text = (element.text or "").strip()
+            lines.append(f"{path} = {text}" if text else path)
+        names = [etree.QName(c).localname for c in children]
+        for child, name in zip(children, names):
+            label = name
+            first = next((c for c in child if isinstance(c.tag, str)), None)
+            if first is not None and not len(first):
+                if etree.QName(first).localname in _YANG_KEYS or names.count(name) > 1:
+                    label = f"{name}[{(first.text or '').strip()}]"
+            walk(child, f"{path}/{label}")
+
+    walk(root, "")
+    return sorted(lines)
+
+
+def _netconf_scope(session: Any, tops: List[Any]) -> Any:
+    """
+    Return a filter for the whole configuration, or None to read every model.
+
+    IOS XE repeats its configuration in the native, OpenConfig and IETF models.
+    The native model has all of it, and reading only that is about ten times faster.
+    """
+    native = "http://cisco.com/ns/yang/Cisco-IOS-XE-native"
+    if session.device.os != "iosxe":
+        return None
+    tags = {f"{{{native}}}native"} | {top.tag for top in tops}
+    scope = _netconf_wrap([etree.Element(tag) for tag in sorted(tags)], "filter")
+    scope.set("type", "subtree")
+    return scope
+
+
+def _netconf_config(session: Any, source: str, scope: Any) -> List[str]:
+    return _netconf_leaves(session.get_config(source=source, filter=scope).data_ele)
+
+
+def _netconf_error(exc: Exception) -> str:
+    """Return a short message for an <rpc-error>, or the plain exception text."""
+    tag = getattr(exc, "tag", None)
+    if not tag:
+        return str(exc)
+    bad = re.search(r"<bad-element>([^<]+)</bad-element>", str(getattr(exc, "info", "") or ""))
+    parts = [
+        str(tag),
+        (getattr(exc, "message", None) or "").strip(),
+        f"element {bad[1]}" if bad else "",
+        f"at {exc.path.strip()}" if getattr(exc, "path", None) else "",
+    ]
+    return ", ".join(part for part in parts if part)
+
+
+def _netconf_diff(before: List[str], after: List[str]) -> List[str]:
+    diff = difflib.unified_diff(before, after, lineterm="", n=0)
+    return [line for line in list(diff)[2:] if line[0] in "+-"]
+
+
+def _get_netconf_session(device_name: str):
+    """Return a connected NETCONF session from the testbed's 'netconf' connection."""
+    device = _load_testbed().devices.get(device_name)
+    if not device:
+        raise ValueError(
+            f"Device '{device_name}' not found in testbed. Use pyats_list_devices for valid names."
+        )
+    if "netconf" not in (getattr(device, "connections", {}) or {}):
+        raise ValueError(
+            f"Device '{device_name}' has no 'netconf' connection block in the testbed. "
+            "Add connections.netconf with class: yang.connector.Netconf (see README)."
+        )
+    session = getattr(device, "netconf", None)
+    if session is None or not getattr(session, "connected", False):
+        device.connect(alias="netconf", via="netconf")
+    return device.netconf
+
+
+def _with_netconf(device_name: str, action) -> Dict[str, Any]:
+    """Run action(session) on a NETCONF session that is always closed again."""
+    session = None
+    try:
+        session = _get_netconf_session(device_name)
+        return {"device": device_name, **action(session)}
+    except Exception as exc:
+        logger.error("NETCONF failed on %s: %s", device_name, exc, exc_info=True)
+        return {"status": "error", "device": device_name, "error": _netconf_error(exc)}
+    finally:
+        if session is not None:
+            try:
+                session.disconnect()
+            except Exception as exc:
+                logger.warning("Error closing NETCONF to %s: %s", device_name, exc)
+
+
+def _netconf_get(session: Any, tops: List[Any], source: str) -> Dict[str, Any]:
+    query = _netconf_wrap(tops, "filter")
+    query.set("type", "subtree")
+    if source == "operational":
+        reply = session.get(filter=query)
+    else:
+        reply = session.get_config(source=source, filter=query)
+    items = [c for c in reply.data_ele if isinstance(c.tag, str)]
+    text = "\n".join(etree.tostring(c, encoding="unicode", pretty_print=True) for c in items)
+    if len(text) > _NETCONF_MAX_CHARS:
+        return {
+            "status": "error",
+            "error": f"The result has {len(text)} characters. Limit: {_NETCONF_MAX_CHARS}.",
+            "suggestion": "Add list keys or leaf names to the filter.",
+        }
+    return {"status": "completed" if text else "no_data", "source": source, "data": text}
+
+
+def _netconf_change(session: Any, tops: List[Any], preview: bool, seconds: int) -> Dict[str, Any]:
+    capabilities = " ".join(session.server_capabilities)
+    if ":candidate:" not in capabilities or ":confirmed-commit:1.1" not in capabilities:
+        return {
+            "status": "error",
+            "error": "The device does not offer a candidate datastore with confirmed commit.",
+            "suggestion": "On IOS XE an administrator can add "
+            "'netconf-yang feature candidate-datastore'. NETCONF then restarts.",
+        }
+    with session.locked("candidate"):
+        scope = _netconf_scope(session, tops)
+        running = _netconf_config(session, "running", scope)
+        if _netconf_config(session, "candidate", scope) != running:
+            return {
+                "status": "error",
+                "error": "Someone has uncommitted edits in the candidate datastore. A commit "
+                "would apply them too, so nothing was changed.",
+            }
+        committed = False
+        try:
+            session.edit_config(
+                target="candidate",
+                config=_netconf_wrap(tops, "config"),
+                default_operation="merge",
+            )
+            session.validate(source="candidate")
+            diff = _netconf_diff(running, _netconf_config(session, "candidate", scope))
+            if not diff:
+                return {"status": "no_change", "diff": []}
+            if preview:
+                return {"status": "preview", "validated": True, "diff": diff}
+            change_id = f"pyats-mcp-{secrets.token_hex(8)}"
+            session.commit(confirmed=True, timeout=str(seconds), persist=change_id)
+            committed = True
+        finally:
+            if not committed:
+                session.discard_changes()
+    return {
+        "status": "pending",
+        "change_id": change_id,
+        "undone_unless_kept_within_seconds": seconds,
+        "diff": diff,
+    }
+
+
+def _netconf_finish(session: Any, change_id: str, action: str) -> Dict[str, Any]:
+    if action == "keep":
+        session.commit(persist_id=change_id)
+    else:
+        session.cancel_commit(persist_id=change_id)
+    return {"status": "kept" if action == "keep" else "undone", "change_id": change_id}
+
+
+async def _netconf_tool(tool: str, device_name: str, detail: str, action) -> str:
+    result = await _run_in_executor(_with_netconf, device_name, action)
+    _log_op(tool, device_name, detail, result["status"], result.get("error"))
+    return json.dumps(result, indent=2)
+
+
+@_tool(annotations=_RO_REMOTE)
+async def pyats_netconf_get(device_name: str, filter_xml: str, source: str = "operational") -> str:
+    """
+    Read selected YANG data from a device over NETCONF.
+
+    PRECONDITION:
+      The device needs NETCONF and a 'netconf' connection block in the testbed:
+        connections:
+          netconf:
+            class: yang.connector.Netconf
+            ip: <address>
+            port: 830
+            credentials: {netconf: {username: ..., password: ...}}
+      The connector does not check the SSH host key by default. Set
+      'hostkey_verify: true' to check it against ~/.ssh/known_hosts.
+
+    Args:
+        device_name: Exact device name.
+        filter_xml:  Subtree filter with YANG namespaces. Select list entries by
+                     key and name the leaves you need. Results are limited to
+                     100,000 characters.
+        source:      "operational" (state and running config), "running" or
+                     "candidate".
+
+    Returns:
+        { "status": "completed|no_data|error", "data": "<xml...>" }
+        "no_data" can also mean that the namespace or path is wrong.
+    """
+    if source not in ("operational", "running", "candidate"):
+        return json.dumps(_err("pyats_netconf_get", device_name, None, f"Bad source '{source}'."))
+    try:
+        tops = _xml_elements(filter_xml, "filter")
+    except (ValueError, etree.XMLSyntaxError) as exc:
+        return json.dumps(_err("pyats_netconf_get", device_name, None, f"Bad filter: {exc}"))
+    return await _netconf_tool(
+        "pyats_netconf_get", device_name, source, lambda s: _netconf_get(s, tops, source)
+    )
+
+
+@_tool(annotations=_CHANGE_REMOTE)
+async def pyats_netconf_change(
+    device_name: str, config_xml: str, preview: bool = True, undo_after_seconds: int = 120
+) -> str:
+    """
+    Preview a NETCONF change, or apply it so that the DEVICE undoes it unless kept.
+
+    WHEN TO USE:
+      Changes that could cut off access or need a check before they stay.
+      1. Call with preview=true. The device validates the change and the diff
+         shows what would change. Nothing is applied.
+      2. After approval, call with preview=false. The change is live at once
+         and the result has a change_id.
+      3. Check the network, then call pyats_netconf_finish with action="keep".
+         If nobody does so in time, the device restores the earlier config.
+
+    IMPORTANT:
+      An undo or timeout restores the whole configuration from before this
+      change, so edits made by others in the meantime are lost too. Keep the
+      window short and tell anyone else who is working on the device.
+      Nothing is saved to startup-config.
+
+    Args:
+        device_name:        Exact device name.
+        config_xml:         Config elements with YANG namespaces. They are merged.
+                            To remove one item, set nc:operation="remove" on it.
+                            Replacing, or removing whole sections, is refused.
+        preview:            true (default) applies nothing.
+        undo_after_seconds: 30 to 3600 (default 120).
+
+    Returns:
+        { "status": "preview|pending|no_change|error", "diff": ["+/path = value"],
+          "change_id": "..." }
+        If a "preview=false" call fails or times out, the change may still be
+        live. The device undoes it at the end of the window.
+    """
+    tool = "pyats_netconf_change"
+    if not 30 <= undo_after_seconds <= 3600:
+        return json.dumps(
+            _err(tool, device_name, None, "undo_after_seconds must be from 30 to 3600.")
+        )
+    try:
+        tops = _xml_elements(config_xml, "config")
+        guard = _netconf_guardrails(tops)
+    except (ValueError, etree.XMLSyntaxError) as exc:
+        guard = f"Bad config: {exc}"
+    if guard:
+        return json.dumps(_err(tool, device_name, None, guard))
+    return await _netconf_tool(
+        tool,
+        device_name,
+        "preview" if preview else "apply",
+        lambda s: _netconf_change(s, tops, preview, undo_after_seconds),
+    )
+
+
+@_tool(annotations=_CHANGE_REMOTE)
+async def pyats_netconf_finish(device_name: str, change_id: str, action: str) -> str:
+    """
+    Keep or undo a pending change made by pyats_netconf_change.
+
+    Args:
+        device_name: Exact device name.
+        change_id:   The change_id from pyats_netconf_change.
+        action:      "keep" makes the change permanent in the running config.
+                     "undo" restores the config from before it, right away.
+
+    Returns:
+        { "status": "kept|undone|error" }
+        An error about the persist-id usually means the time ran out and the
+        device already undid the change. Read the config to be sure.
+    """
+    if action not in ("keep", "undo") or not (change_id or "").strip():
+        return json.dumps(
+            _err(
+                "pyats_netconf_finish",
+                device_name,
+                None,
+                "Give a change_id and action 'keep' or 'undo'.",
+            )
+        )
+    return await _netconf_tool(
+        "pyats_netconf_finish",
+        device_name,
+        f"{action} {change_id}",
+        lambda s: _netconf_finish(s, change_id.strip(), action),
+    )
 
 
 def _static_raw() -> Dict[str, Any]:

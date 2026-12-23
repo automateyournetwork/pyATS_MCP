@@ -18,7 +18,7 @@ Point an agent at it and it can look up a device, run and parse a show command, 
 ## At a glance
 
 - **Transport** — Streamable HTTP (`mcp>=2.3.0`), stateful or stateless, chosen with one environment variable. STDIO is gone.
-- **37 tools** across discovery, show commands, cable tests, configuration, Genie learn/diff, Genie Clean, declarative testing (Blitz, Robot Framework, AEtest), generic REST/RESTCONF, and Cisco XPresso.
+- **40 tools** across discovery, show commands, cable tests, configuration, NETCONF, Genie learn/diff, Genie Clean, declarative testing (Blitz, Robot Framework, AEtest), generic REST/RESTCONF, and Cisco XPresso.
 - **Two ways to fan out** a command across many devices — a shared thread pool for everyday use, or one OS process per device (`pyats.async_.pcall`) when you want real isolation at scale.
 - **Guardrails, not honor systems** — dangerous commands are blocked before they reach a device, Genie Clean can never run a stage that reboots or reimages one, and destructive actions require an exact confirmation phrase.
 - **Nothing hard-coded** — every credential and device detail lives in `.env`, pulled into `testbed.yaml` at runtime via `%ENV{}` substitution.
@@ -394,7 +394,7 @@ The agent chains these itself — you describe the outcome, it picks the tools.
 
 ## Available Tools
 
-37 tools, grouped by what they do.
+40 tools, grouped by what they do.
 
 **Discovery**
 
@@ -452,6 +452,9 @@ The agent chains these itself — you describe the outcome, it picks the tools.
 | Tool | Description |
 |------|-------------|
 | `pyats_rest_request` | Generic REST/RESTCONF/NX-API call via pyATS's `rest.connector` (a separate connection type from CLI/SSH). If a device has both `ssh` and `rest` connections, set `via: ssh` under `connections.defaults` so the CLI tools know which to use |
+| `pyats_netconf_get` | Read selected YANG data over NETCONF. Needs a `netconf` connection block with `class: yang.connector.Netconf` |
+| `pyats_netconf_change` | Preview a NETCONF change, or apply it with a time limit. The device undoes it unless it is kept. Needs a candidate datastore and confirmed commit; on IOS XE, `netconf-yang feature candidate-datastore` |
+| `pyats_netconf_finish` | Keep or undo a pending NETCONF change by its ID |
 | `pyats_xpresso_request` | Authenticated call to Cisco XPresso's REST API v2 (test requests, jobs, testbeds, images, …) |
 
 **Dynamic testbeds** — see [Dynamic Testbeds](#dynamic-testbeds)
