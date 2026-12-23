@@ -377,7 +377,8 @@ commands = {(r["command"], r["os"]) for r in srv._load_parser_index()}
 templates = [re.compile(re.sub(r"\\{\w+\\}", r"\\S+", re.escape(name)))
              for name, os_name in commands if os_name == "iosxe" and "{" in name
              and not name.startswith("show {")]
-missing = [c for group in srv._BUNDLES.values() for c in group
+# Genie parses EEM policies on IOS XR only, so this bundle returns text.
+missing = [c for name, group in srv._BUNDLES.items() if name != "eem" for c in group
            if (c, "iosxe") not in commands and not any(t.fullmatch(c) for t in templates)]
 top = srv._search_parsers("cable tdr", "iosxe", None, 5, True)["matches"]
 print(json.dumps({
