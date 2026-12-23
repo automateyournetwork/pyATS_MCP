@@ -4383,6 +4383,14 @@ _BUNDLES: Dict[str, List[str]] = {
         "show stack-power detail",
         "show stackwise-virtual",
     ],
+    "licensing": [
+        "show clock",
+        "show ntp status",
+        "show license summary",
+        "show license usage",
+        "show license status",
+        "show license authorization",
+    ],
     "capacity": [
         "show processes cpu sorted",
         "show processes memory sorted",
@@ -4467,6 +4475,9 @@ async def pyats_diagnostic_bundle(
                        StackWise Virtual. Take port state from 'show switch
                        detail': the port summary can parse as no_data when
                        ports are down
+      licensing        licenses in use, enforcement, transport and reporting
+                       deadlines. "IN USE" does not mean reporting is current:
+                       compare the deadline with the device clock
       capacity         CPU, memory, platform resources, TCAM
       access_security  802.1X/MAB sessions, device tracking, MACsec
 
