@@ -39,6 +39,9 @@ def _make_stub_modules():
         "genie.libs.parser.utils": types.ModuleType("genie.libs.parser.utils"),
         "genie.utils": types.ModuleType("genie.utils"),
         "genie.utils.diff": types.ModuleType("genie.utils.diff"),
+        "unicon": types.ModuleType("unicon"),
+        "unicon.eal": types.ModuleType("unicon.eal"),
+        "unicon.eal.dialogs": types.ModuleType("unicon.eal.dialogs"),
     }
 
     # dotenv
@@ -51,6 +54,9 @@ def _make_stub_modules():
     # pyats.async_.pcall — real tests patch srv._pcall_show_command /
     # srv._pcall_configure_devices directly, so this stub only needs to exist.
     stubs["pyats.async_"].pcall = MagicMock()  # type: ignore[attr-defined]
+
+    # Prompt answers are checked live; offline devices never prompt.
+    stubs["unicon.eal.dialogs"].Dialog = MagicMock()  # type: ignore[attr-defined]
 
     # genie parser utility
     stubs["genie.libs.parser.utils"].get_parser = MagicMock(
@@ -561,6 +567,86 @@ class TestPyatsRollbackConfig(unittest.TestCase):
         with patch.object(srv, "apply_device_configuration_async", new=AsyncMock(return_value=ok)):
             result = _json(_run(srv.pyats_rollback_config("router-1")))
         assert result["snapshot_lines"] == 1
+
+
+class RollbackDevice:
+    """An IOS XE device whose running-config really changes."""
+
+    os = "iosxe"
+
+    def __init__(self, copy="1024 bytes copied in 0.1 secs", replace_works=True):
+        self.config, self.saved = ["hostname r1"], None
+        self.copy, self.replace_works, self.sent = copy, replace_works, []
+
+    def enable(self):
+        pass
+
+    def configure(self, lines):
+        self.config += lines
+        return ""
+
+    def execute(self, command, **_):
+        self.sent.append(command)
+        if command == "show running-config":
+            header = ["Building configuration...", "", "Current configuration : 99 bytes", "!"]
+            return "\r\n".join(header + self.config)
+        if command.startswith("copy running-config"):
+            self.saved = list(self.config)
+            return self.copy
+        if command.startswith("configure replace") and self.replace_works:
+            self.config = list(self.saved)
+        return "Rollback Done"
+
+
+class TestVerifiedRollback(unittest.TestCase):
+    APPLET = ["event manager applet X", " event none"]
+
+    def setUp(self):
+        srv._config_snapshots.clear()
+        srv._rollback_files.clear()
+
+    def change(self, device, **kwargs):
+        with (
+            patch.object(srv, "_get_device", return_value=device),
+            patch.object(srv, "_disconnect_device"),
+        ):
+            changed = _json(_run(srv.pyats_configure_with_diff("r1", self.APPLET, **kwargs)))
+            return changed, _json(_run(srv.pyats_rollback_config("r1")))
+
+    def test_rollback_removes_added_lines(self):
+        device = RollbackDevice()
+        changed, result = self.change(device)
+        assert changed["status"] == "success"
+        assert result["status"] == "success" and result["verified"] is True
+        assert device.config == ["hostname r1"]
+        assert device.sent[-1] == "delete /force flash:pyats-mcp-rollback.cfg"
+        assert "r1" not in srv._config_snapshots
+
+    def test_incomplete_rollback_is_an_error_and_can_be_retried(self):
+        device = RollbackDevice(replace_works=False)
+        _, result = self.change(device)
+        assert result["status"] == "error"
+        assert result["remaining_diff"] == ["+event manager applet X", "+ event none"]
+        assert "r1" in srv._config_snapshots
+        assert not any(c.startswith("delete") for c in device.sent)
+
+    def test_no_change_without_a_rollback_point(self):
+        device = RollbackDevice(copy="%Error opening flash: (No space left on device)")
+        changed, _ = self.change(device)
+        assert changed["status"] == "error" and "nothing was changed" in changed["error"]
+        assert device.config == ["hostname r1"]
+
+    def test_rollback_point_can_be_declined(self):
+        device = RollbackDevice()
+        changed, result = self.change(device, save_rollback_snapshot=False)
+        assert changed["status"] == "success" and result["status"] == "error"
+        assert not any(c.startswith("copy") for c in device.sent)
+
+    def test_other_platforms_do_not_claim_a_verified_rollback(self):
+        device = RollbackDevice()
+        device.os = "nxos"
+        _, result = self.change(device)
+        assert result["verified"] is False and "may remain" in result["message"]
 
 
 class TestPyatsGetNeighbors(unittest.TestCase):

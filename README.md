@@ -424,7 +424,7 @@ The agent chains these itself — you describe the outcome, it picks the tools.
 | `pyats_configure_devices_multi` | Apply configuration across multiple devices concurrently (thread pool) |
 | `pyats_pcall_configure_devices` | Same, but one OS process per device |
 | `pyats_configure_with_diff` | Apply config and return a before/after diff |
-| `pyats_rollback_config` | Roll back to the last saved configuration snapshot |
+| `pyats_rollback_config` | Roll back to the last saved snapshot. On IOS and IOS XE it uses `configure replace` and checks the result. Other platforms only get the old lines re-applied |
 
 **State & diagnostics**
 
