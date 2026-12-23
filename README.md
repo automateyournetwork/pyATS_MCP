@@ -18,7 +18,7 @@ Point an agent at it and it can look up a device, run and parse a show command, 
 ## At a glance
 
 - **Transport** — Streamable HTTP (`mcp>=2.3.0`), stateful or stateless, chosen with one environment variable. STDIO is gone.
-- **40 tools** across discovery, show commands, cable tests, configuration, NETCONF, Genie learn/diff, Genie Clean, declarative testing (Blitz, Robot Framework, AEtest), generic REST/RESTCONF, and Cisco XPresso.
+- **42 tools** across discovery, show commands, cable tests, configuration, NETCONF, Genie learn/diff, Genie Clean, declarative testing (Blitz, Robot Framework, AEtest), generic REST/RESTCONF, and Cisco XPresso.
 - **Two ways to fan out** a command across many devices — a shared thread pool for everyday use, or one OS process per device (`pyats.async_.pcall`) when you want real isolation at scale.
 - **Guardrails, not honor systems** — dangerous commands are blocked before they reach a device, Genie Clean can never run a stage that reboots or reimages one, and destructive actions require an exact confirmation phrase.
 - **Nothing hard-coded** — every credential and device detail lives in `.env`, pulled into `testbed.yaml` at runtime via `%ENV{}` substitution.
@@ -394,7 +394,7 @@ The agent chains these itself — you describe the outcome, it picks the tools.
 
 ## Available Tools
 
-40 tools, grouped by what they do.
+42 tools, grouped by what they do.
 
 **Discovery**
 
@@ -435,6 +435,8 @@ The agent chains these itself — you describe the outcome, it picks the tools.
 | `pyats_find_interface_by_ip` | Find which interface owns a given IP address |
 | `pyats_learn_feature` | Genie `device.learn()` for a whole feature (interface, ospf, bgp, …), optionally saved as a named snapshot |
 | `pyats_diff_learned_snapshots` | Diff two snapshots saved by `pyats_learn_feature` |
+| `pyats_state_snapshot` | Save learned features before a change. The snapshot is a private file in `PYATS_MCP_STATE_DIR` (default `~/.pyats-mcp/state`), so it survives a restart |
+| `pyats_state_compare` | Learn the same features again and list what changed. Ignores traffic counters and timers, and always reports rising error counters and failed reads |
 | `pyats_cable_diagnostics` | Read or run a copper cable test (TDR) on one IOS or IOS XE switch port. See [Cable tests](#cable-tests) |
 | `pyats_diagnostic_bundle` | Run a fixed set of read-only IOS XE commands over one connection: `interface`, `layer2`, `hardware`, `platform_health`, `stack`, `licensing`, `eem`, `forwarding`, `upgrade`, `capacity` or `access_security` |
 
