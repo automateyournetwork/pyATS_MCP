@@ -2654,7 +2654,7 @@ async def pyats_rest_request(
     device_name: str,
     method: str,
     api_url: str,
-    payload: Optional[str] = None,
+    payload: Union[str, Dict[str, Any], List[Any], None] = None,
     content_type: Optional[str] = None,
     headers: Optional[Dict[str, str]] = None,
     timeout: int = 30,
@@ -2683,8 +2683,8 @@ async def pyats_rest_request(
         method:       One of GET, POST, PUT, PATCH, DELETE.
         api_url:      Path portion of the URL, e.g.
                       "/restconf/data/ietf-interfaces:interfaces".
-        payload:      JSON/XML body string for POST/PUT/PATCH (ignored for
-                      GET/DELETE).
+        payload:      Body for POST/PUT/PATCH: a JSON object, or a JSON or
+                      XML string (ignored for GET/DELETE).
         content_type: "json" or "xml" (defaults to the connector's default).
         headers:      Extra HTTP headers as a dict.
         timeout:      Request timeout in seconds (default 30).
@@ -2701,6 +2701,9 @@ async def pyats_rest_request(
         return json.dumps(
             _err("pyats_rest_request", device_name, api_url, "api_url is empty."), indent=2
         )
+    # MCP clients and the SDK may deliver a JSON body already decoded.
+    if payload is not None and not isinstance(payload, str):
+        payload = json.dumps(payload)
     try:
         result = await _run_in_executor(
             _execute_rest_request,
