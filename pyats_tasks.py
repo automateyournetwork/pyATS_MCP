@@ -65,6 +65,8 @@ TASK_TOOLS = frozenset(
         "pyats_xpresso_request",
         "pyats_testbed_build",
         "pyats_testbed_validate",
+        "pyats_cable_diagnostics",
+        "pyats_diagnostic_bundle",
     }
 )
 

@@ -25,7 +25,7 @@ The server can now **build, hold and use a pyATS testbed entirely in memory**, s
 
 pyATS accepts a dict in `pyats.topology.loader.load()`, and `%ENV{}` substitution works from a dict, so nothing needs to touch disk for normal operation. The existing ~50 tools call one `_load_testbed()` function, which now returns the active dynamic testbed when one is activated. They needed no changes.
 
-## Tools (8, 34 total)
+## Tools (8)
 
 | Tool | Purpose |
 |------|---------|

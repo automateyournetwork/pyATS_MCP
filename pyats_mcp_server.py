@@ -1197,6 +1197,8 @@ _READ_TOOLS = frozenset(
         "pyats_testbed_get",
         "pyats_testbed_sources",
         "pyats_diff_learned_snapshots",
+        "pyats_search_parsers",
+        "pyats_diagnostic_bundle",
     }
 )
 _RESULT_MODE = os.environ.get("PYATS_MCP_RESULT_MODE", "legacy")
@@ -3985,6 +3987,488 @@ async def pyats_testbed_validate(
         return json.dumps(
             _err("pyats_testbed_validate", None, name, f"{type(exc).__name__}: {exc}"), indent=2
         )
+
+
+# ===========================================================================
+# PHYSICAL LAYER, PARSER DISCOVERY AND DIAGNOSTIC BUNDLES
+# ===========================================================================
+
+_TDR_TEST = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True
+)
+
+# One physical port. No ranges, lists, VLANs, port-channels or extra words: the
+# value is placed in an exec command.
+_PHYSICAL_PORT_RE = re.compile(r"[A-Za-z][A-Za-z-]{1,30} ?\d{1,3}(?:/\d{1,3}){1,3}")
+_TDR_PAIR_RE = re.compile(r"[A-D]|\d-\d")
+_TDR_REMOTE_RE = re.compile(r"(?:Pair [A-D]|N/A|Unknown)", re.IGNORECASE)
+_TDR_POLL_SECONDS = 2.0
+
+
+def _physical_port(interface: str) -> Optional[str]:
+    """Return a safe physical port name, or None."""
+    name = (interface or "").strip()
+    return name if _PHYSICAL_PORT_RE.fullmatch(name) else None
+
+
+def _tdr_number(value: Any) -> Optional[int]:
+    match = re.fullmatch(r"(\d+)m?", str(value or ""))
+    return int(match.group(1)) if match else None
+
+
+def _summarize_tdr(parsed: Any) -> Optional[Dict[str, Any]]:
+    """
+    Normalise Genie's TDR output, or return None when it cannot be trusted.
+
+    Genie releases before the parser rewrite put text such as
+    "meters Pair A      Normal" in the status field instead of failing, so the
+    values are checked here rather than assumed to be right.
+    """
+    ports = parsed.get("interface") if isinstance(parsed, dict) else None
+    if not isinstance(ports, dict) or len(ports) != 1:
+        return None
+    port, data = next(iter(ports.items()))
+    pairs = {}
+    for pair, row in (data.get("pairs") or {}).items():
+        status = " ".join(str(row.get("status", "")).split())
+        remote = str(row.get("remote_pair", ""))
+        if (
+            not _TDR_PAIR_RE.fullmatch(str(pair))
+            or not _TDR_REMOTE_RE.fullmatch(remote)
+            or not status
+            or "meters" in status.lower()
+            or "pair " in status.lower()
+        ):
+            return None
+        pairs[pair] = {
+            "status": status,
+            "length_m": _tdr_number(row.get("length")),
+            "tolerance_m": _tdr_number(row.get("tolerance")),
+            "remote_pair": None if remote.upper() == "N/A" else remote,
+        }
+    if not pairs:
+        return None
+
+    states = {row["status"].lower() for row in pairs.values()}
+    faults = [name for name, row in pairs.items() if row["status"].lower() != "normal"]
+    if "not completed" in states:
+        verdict = "incomplete"
+    elif not faults:
+        verdict = "normal"
+    elif states == {"open"} and all(
+        row["length_m"] is not None and row["length_m"] <= (row["tolerance_m"] or 0)
+        for row in pairs.values()
+    ):
+        verdict = "open_at_port"
+    else:
+        verdict = "fault"
+    ran_at = " ".join(str(data[k]) for k in ("date", "time") if data.get(k))
+    return {
+        "interface": port,
+        "speed": data.get("speed"),
+        "last_run": ran_at or None,
+        "verdict": verdict,
+        "fault_pairs": [] if verdict == "incomplete" else faults,
+        "pairs": pairs,
+    }
+
+
+def _read_tdr(device, port: str) -> Dict[str, Any]:
+    """Read the switch's stored TDR result once."""
+    raw = _read_cli(device, f"show cable-diagnostics tdr interface {port}")
+    text = clean_output(raw) if isinstance(raw, str) else ""
+    if re.search(r"never run", text, re.IGNORECASE):
+        return {"state": "never_run", "raw": text}
+    if text.lstrip().startswith("%"):
+        return {"state": "rejected", "raw": text}
+    try:
+        parsed = _parse_capture(device, f"show cable-diagnostics tdr interface {port}", raw)
+    except Exception as exc:
+        return {"state": "unparsed", "raw": text, "parse_error": type(exc).__name__[:80]}
+    summary = _summarize_tdr(parsed)
+    if summary is None:
+        return {"state": "unparsed", "raw": text, "parse_error": "UnexpectedParserValues"}
+    return {"state": "result", "result": summary}
+
+
+def _port_status(device, port: str) -> Optional[str]:
+    """Return the port's status word (connected, notconnect, ...) or None if unknown."""
+    captured = _read_once(device, f"show interfaces {port} status")
+    ports = captured["output"].get("interfaces") if captured["parsed"] else None
+    if not isinstance(ports, dict) or len(ports) != 1:
+        return None
+    return next(iter(ports.values())).get("status")
+
+
+def _execute_cable_diagnostics(
+    device_name: str, port: str, run_test: bool, allow_link_disruption: bool, timeout: int
+) -> Dict[str, Any]:
+    base = {"device": device_name, "interface": port, "test_started": False}
+    device = None
+    try:
+        device = _get_device(device_name)
+        if getattr(device, "os", None) not in ("iosxe", "ios"):
+            return {**base, "status": "error", "error": "TDR is supported here for IOS and IOS XE."}
+        _enable(device)
+        before = _read_tdr(device, port)
+        if before["state"] == "rejected":
+            return {**base, "status": "error", "error": "The port does not support TDR.", **before}
+        if not run_test:
+            return {**base, "status": "completed", **before}
+
+        link = _port_status(device, port)
+        base["link_status_before"] = link
+        if link != "notconnect" and not allow_link_disruption:
+            return {
+                **base,
+                "status": "confirmation_required",
+                "error": f"Port status is {link or 'unknown'}. TDR can drop the link.",
+                "suggestion": "Get approval, then repeat with allow_link_disruption=true.",
+            }
+
+        command = f"test cable-diagnostics tdr interface {port}"
+        base["test_started"] = True
+        reply = clean_output(str(_read_cli(device, command)))
+        if re.search(r"^\s*%", reply, re.MULTILINE):
+            return {
+                **base,
+                "status": "error",
+                "error": "The device rejected the test.",
+                "raw": reply,
+            }
+
+        # The switch lists the port as "Not Completed" until every pair is
+        # measured. That took about 13 seconds on a Catalyst 9300, so poll.
+        previous = before.get("result", {}).get("last_run")
+        started = time.monotonic()
+        while True:
+            now = _read_tdr(device, port)
+            result = now.get("result", {})
+            fresh = result.get("last_run") is None or result["last_run"] != previous
+            if now["state"] == "unparsed":
+                return {**base, "status": "completed", **now}
+            if now["state"] == "result" and fresh and result["verdict"] != "incomplete":
+                elapsed = round(time.monotonic() - started, 1)
+                return {**base, "status": "completed", "elapsed_seconds": elapsed, **now}
+            if time.monotonic() - started >= timeout:
+                return {
+                    **base,
+                    "status": "incomplete",
+                    "error": f"No finished result after {timeout}s. Do not start it again yet.",
+                    "suggestion": "Call again with run_test=false to read the result.",
+                    **now,
+                }
+            time.sleep(_TDR_POLL_SECONDS)
+    except Exception as exc:
+        return {
+            **base,
+            "status": "error",
+            "error": type(exc).__name__,
+            "outcome_unknown": base["test_started"],
+        }
+    finally:
+        _disconnect_device(device)
+
+
+@_tool(annotations=_TDR_TEST)
+async def pyats_cable_diagnostics(
+    device_name: str,
+    interface: str,
+    run_test: bool = False,
+    allow_link_disruption: bool = False,
+    timeout: int = 45,
+) -> str:
+    """
+    Read or run a copper cable test (TDR) on one switch port, as structured JSON.
+
+    WHEN TO USE:
+      A copper port is down, flapping, erroring or stuck at a low speed and you
+      need to know whether the cable is at fault and roughly where.
+      Copper ports on IOS and IOS XE switches only; not fibre or virtual devices.
+
+    SAFETY:
+      The default only reads the last stored result. run_test=true starts a new
+      test, which CAN DROP THE LINK for a few seconds. Unless the port is
+      'notconnect', it is refused until allow_link_disruption=true. Set that only
+      after the user has approved the interruption on that exact port.
+
+    Args:
+        device_name:           Exact device name.
+        interface:             One physical port, e.g. 'Gi1/0/37'. No ranges.
+        run_test:              Start a new test and wait for it (default false).
+        allow_link_disruption: Approve testing a port that may be in use.
+        timeout:               Seconds to wait for the result (15-120).
+
+    Returns:
+        { "status": "completed", "state": "result", "result": { "verdict":
+          "normal|open_at_port|fault|incomplete", "fault_pairs": [...],
+          "last_run": "...", "pairs": { "A": { "status", "length_m",
+          "tolerance_m", "remote_pair" } } } }
+        "open_at_port" (every pair open at about 0 m) usually means no cable is
+        plugged in. Compare "last_run" with the device clock when reading an old
+        result. Other statuses: confirmation_required, incomplete, error.
+    """
+    tool = "pyats_cable_diagnostics"
+    port = _physical_port(interface)
+    if port is None:
+        message = "interface must be one physical port such as 'Gi1/0/37'."
+        return json.dumps(_err(tool, device_name, interface, message), indent=2)
+    result = await _run_in_executor(
+        _execute_cable_diagnostics,
+        device_name,
+        port,
+        run_test,
+        allow_link_disruption,
+        min(max(timeout, 15), 120),
+    )
+    action = "test" if result["test_started"] else "show"
+    _log_op(
+        tool,
+        device_name,
+        f"{action} cable-diagnostics tdr interface {port}",
+        result["status"],
+        result.get("error"),
+    )
+    return json.dumps(result, indent=2)
+
+
+_parser_index: Optional[List[Dict[str, Any]]] = None
+
+
+def _load_parser_index() -> List[Dict[str, Any]]:
+    """Flatten the parser catalogue that ships with the installed Genie release."""
+    global _parser_index
+    if _parser_index is None:
+        import genie.libs.parser as package
+
+        catalogue = json.loads((Path(package.__file__).parent / "parsers.json").read_text())
+        rows: Dict[tuple, Dict[str, Any]] = {}
+
+        def walk(command, os_name, node):
+            if node.get("class"):
+                rows.setdefault(
+                    (command, os_name),
+                    {
+                        "command": command,
+                        "os": os_name,
+                        "parser": node["class"],
+                        "schema": node.get("schema"),
+                    },
+                )
+            for child in (node.get("folders") or {}).values():
+                walk(command, os_name, child)
+
+        for command, entry in catalogue.items():
+            if not isinstance(entry, dict):  # catalogue metadata, not a command
+                continue
+            for os_name, node in (entry.get("folders") or {}).items():
+                walk(command, os_name, node)
+        _parser_index = list(rows.values())
+    return _parser_index
+
+
+def _search_parsers(
+    query: str, os_name: Optional[str], device_name: Optional[str], limit: int, schema: bool
+) -> Dict[str, Any]:
+    if device_name:
+        device = _descriptions(_load_testbed()).get(device_name)
+        if device is None:
+            raise ValueError(f"Device '{device_name}' not found in testbed.")
+        os_name = getattr(device, "os", None)
+    words = re.findall(r"[a-z0-9]+", query.lower())
+    if not words:
+        raise ValueError("query must contain a word to search for.")
+
+    scored = []
+    for row in _load_parser_index():
+        if os_name and row["os"] != os_name.lower():
+            continue
+        tokens = re.findall(r"[a-z0-9]+", row["command"].lower())
+        exact = sum(word in tokens for word in words)
+        partial = sum(any(t.startswith(word) for t in tokens) for word in words)
+        if partial < len(words):
+            continue
+        first = min(i for i, t in enumerate(tokens) if any(t.startswith(w) for w in words))
+        scored.append((-exact, first, len(tokens), row["command"], row["os"], row))
+    scored.sort(key=lambda item: item[:5])
+    keys = ("command", "os", "parser") + (("schema",) if schema else ())
+    return {
+        "status": "completed",
+        "query": query,
+        "os": os_name,
+        "total_matches": len(scored),
+        "matches": [{key: item[5][key] for key in keys} for item in scored[:limit]],
+    }
+
+
+@_tool(annotations=_RO)
+async def pyats_search_parsers(
+    query: str,
+    os: Optional[str] = None,
+    device_name: Optional[str] = None,
+    limit: int = 20,
+    include_schema: bool = False,
+) -> str:
+    """
+    Search the installed Genie library for commands that return structured JSON.
+
+    WHEN TO USE:
+      Before pyats_run_show_command, when you are unsure of the exact command or
+      whether its output will be parsed. Genie ships thousands of parsers.
+      Nothing is sent to any device.
+
+    Args:
+        query:          Words that must all appear in the command, e.g. 'power inline'.
+        os:             Limit to one OS, e.g. 'iosxe', 'nxos', 'iosxr', 'junos'.
+        device_name:    Use this testbed device's OS instead.
+        limit:          Maximum matches to return (1-50).
+        include_schema: Also return the output schema. Use with a small limit.
+
+    Returns:
+        { "status": "completed", "total_matches": 9,
+          "matches": [ {"command": "show power inline {interface}", "os": "iosxe",
+                        "parser": "ShowPowerInline"} ] }
+        Replace {placeholders} before running. Some parsers match commands that
+        pyats_run_show_command refuses, such as those containing a pipe.
+    """
+    tool = "pyats_search_parsers"
+    try:
+        result = await _run_in_executor(
+            _search_parsers, query, os, device_name, min(max(limit, 1), 50), include_schema
+        )
+        _log_op(tool, device_name, query, "completed")
+        return json.dumps(result, indent=2)
+    except Exception as exc:
+        return json.dumps(_err(tool, device_name, query, str(exc)), indent=2)
+
+
+# Every command has an IOS XE Genie parser; test_pyats_diagnostics.py checks that.
+_BUNDLES: Dict[str, List[str]] = {
+    "interface": [
+        "show interfaces {interface}",
+        "show interfaces {interface} status",
+        "show interfaces {interface} counters errors",
+        "show interfaces {interface} transceiver detail",
+        "show power inline {interface}",
+    ],
+    "layer2": [
+        "show spanning-tree summary",
+        "show spanning-tree inconsistentports",
+        "show etherchannel summary",
+        "show interfaces trunk",
+        "show interfaces status err-disabled",
+        "show errdisable recovery",
+    ],
+    "hardware": [
+        "show environment all",
+        "show inventory",
+        "show switch",
+        "show redundancy",
+        "show diagnostic post",
+    ],
+    "capacity": [
+        "show processes cpu sorted",
+        "show processes memory sorted",
+        "show platform resources",
+        "show platform hardware fed switch active fwd-asic resource tcam utilization",
+    ],
+    "access_security": [
+        "show authentication sessions",
+        "show device-tracking database",
+        "show macsec summary",
+        "show mka sessions",
+    ],
+}
+
+
+def _execute_bundle(device_name: str, commands: List[str]) -> Dict[str, Any]:
+    device = None
+    try:
+        device = _get_device(device_name)
+        if getattr(device, "os", None) != "iosxe":
+            return {
+                "status": "error",
+                "device": device_name,
+                "error": "Diagnostic bundles are defined for IOS XE only.",
+                "suggestion": "Use pyats_search_parsers to find commands for this OS.",
+            }
+        results = {}
+        for command in commands:
+            try:
+                captured = _read_once(device, command)
+            except CollectionRefused:
+                raise
+            except Exception as exc:
+                results[command] = {"state": "failed", "error": type(exc).__name__}
+                if not device.is_connected():
+                    break
+                continue
+            if captured["parsed"]:
+                results[command] = {"state": "parsed", "output": captured["output"]}
+            elif captured["parse_error"] in ("EmptyOutput", "SchemaEmptyParserError"):
+                # Usually "nothing to report", but keep the text so it can be checked.
+                results[command] = {"state": "no_data", "output": captured["output"]}
+            else:
+                results[command] = {"state": "raw", **captured}
+        for command in commands:
+            results.setdefault(command, {"state": "not_run"})
+        states = [row["state"] for row in results.values()]
+        gaps = sum(state in ("failed", "not_run") for state in states)
+        return {
+            "status": "error" if gaps == len(states) else "partial" if gaps else "completed",
+            "device": device_name,
+            "summary": {state: states.count(state) for state in sorted(set(states))},
+            "results": results,
+        }
+    except CollectionRefused:
+        raise
+    except Exception as exc:
+        return {"status": "error", "device": device_name, "error": type(exc).__name__}
+    finally:
+        _disconnect_device(device)
+
+
+@_tool(annotations=_RO_REMOTE)
+async def pyats_diagnostic_bundle(
+    device_name: str, bundle: str, interface: Optional[str] = None
+) -> str:
+    """
+    Run a fixed set of related show commands over one connection (IOS XE).
+
+    WHEN TO USE:
+      To collect the usual evidence for one kind of problem in a single call.
+      Read-only. For a cable test use pyats_cable_diagnostics.
+
+    BUNDLES:
+      interface        one port: state, errors, optics, PoE (needs interface)
+      layer2           spanning tree, port-channels, trunks, err-disabled ports
+      hardware         power, fans, temperature, inventory, stack, POST
+      capacity         CPU, memory, platform resources, TCAM
+      access_security  802.1X/MAB sessions, device tracking, MACsec
+
+    Args:
+        device_name: Exact device name.
+        bundle:      One of the names above.
+        interface:   One physical port, only for the 'interface' bundle.
+
+    Returns:
+        { "status": "completed|partial|error", "summary": {"parsed": 4},
+          "results": { "<command>": {"state": "...", "output": ...} } }
+        States: parsed; raw (text, no usable parser result); no_data (no entries
+        found); failed (rejected or errored, so NOT evidence of health); not_run.
+    """
+    tool = "pyats_diagnostic_bundle"
+    if bundle not in _BUNDLES:
+        message = f"Unknown bundle. Choose one of: {', '.join(_BUNDLES)}."
+        return json.dumps(_err(tool, device_name, bundle, message), indent=2)
+    port = _physical_port(interface) if interface else None
+    if (bundle == "interface") != bool(interface) or (interface and port is None):
+        message = "Give one physical port such as 'Gi1/0/37' with the 'interface' bundle only."
+        return json.dumps(_err(tool, device_name, bundle, message), indent=2)
+    commands = [command.format(interface=port) for command in _BUNDLES[bundle]]
+    result = await _read(_execute_bundle, device_name, commands, minimum=len(commands))
+    _log_op(tool, device_name, bundle, result.get("status", "error"), result.get("error"))
+    return json.dumps({"bundle": bundle, **result}, indent=2)
 
 
 # ---------------------------------------------------------------------------

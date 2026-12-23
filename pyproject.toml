@@ -13,7 +13,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
 dependencies = [
-    "pyats[full]==25.2.0",
+    "pyats[full]==26.11",
     "setuptools<81",
     "mcp>=2.3.0,<3.0.0",
     "pydantic>=2.0.0,<3.0.0",
