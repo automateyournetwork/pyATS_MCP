@@ -436,7 +436,7 @@ The agent chains these itself — you describe the outcome, it picks the tools.
 | `pyats_learn_feature` | Genie `device.learn()` for a whole feature (interface, ospf, bgp, …), optionally saved as a named snapshot |
 | `pyats_diff_learned_snapshots` | Diff two snapshots saved by `pyats_learn_feature` |
 | `pyats_cable_diagnostics` | Read or run a copper cable test (TDR) on one IOS or IOS XE switch port. See [Cable tests](#cable-tests) |
-| `pyats_diagnostic_bundle` | Run a fixed set of read-only IOS XE commands over one connection: `interface`, `layer2`, `hardware`, `platform_health`, `capacity` or `access_security` |
+| `pyats_diagnostic_bundle` | Run a fixed set of read-only IOS XE commands over one connection: `interface`, `layer2`, `hardware`, `platform_health`, `stack`, `capacity` or `access_security` |
 
 **Testing & automation**
 
