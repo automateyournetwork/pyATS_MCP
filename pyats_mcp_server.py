@@ -3537,6 +3537,225 @@ _CHANGE_REMOTE = ToolAnnotations(
 
 
 # ===========================================================================
+# BEFORE AND AFTER STATE
+#
+# Snapshots are files, so the "after" call may come from another process.
+# ===========================================================================
+_STATE_DIR = Path(
+    os.environ.get("PYATS_MCP_STATE_DIR") or Path.home() / ".pyats-mcp" / "state"
+).expanduser()
+_STATE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_STATE_FEATURE = re.compile(r"[a-z][a-z0-9_]{0,40}")
+_STATE_MAX_CHANGES = 200
+_ERROR_FIELD = re.compile(r"err|crc|drop|discard|collision|runt|giant|frame|overrun|loss|flap")
+# Volatile fields that Genie's own exclude lists miss on some platforms.
+_VOLATILE = re.compile(
+    r"(_pkts|_octets|_rate|_received|_sent|_time|uptime|_age|_timer)$"
+    r"|^(chars|pkts|counters|time|age|expires|last)_|^(age|uptime|hold_time|updated)$"
+)
+
+
+_OPS_INTERNAL = {"attributes", "callables", "commands", "connections", "context_manager"} | {
+    "device",
+    "diff_ignore",
+    "maker",
+    "ops_schema",
+    "raw_data",
+}
+
+
+def _ops_state(ops: Any) -> Any:
+    """Return what Genie learned. Most features use .info; platform uses plain attributes."""
+    info = getattr(ops, "info", None)
+    if info is None:
+        info = {k: v for k, v in vars(ops).items() if k not in _OPS_INTERNAL | {"info", "exclude"}}
+    return _to_jsonable(info)
+
+
+def _state_leaves(value: Any, path: tuple = ()) -> Dict[tuple, Any]:
+    """Flatten nested state to {path: value}."""
+    if isinstance(value, (dict, list)) and value:
+        items = value.items() if isinstance(value, dict) else enumerate(value)
+        return {
+            k: v for key, sub in items for k, v in _state_leaves(sub, path + (str(key),)).items()
+        }
+    return {path: value}
+
+
+def _state_compare(before: Any, after: Any, exclude: List[str]) -> Dict[str, Any]:
+    """Return changed values, risen error counters, and the names of ignored fields."""
+    old, new = _state_leaves(before), _state_leaves(after)
+    changes, errors, ignored = [], [], set()
+    for path in sorted(old.keys() | new.keys()):
+        a, b = old.get(path), new.get(path)
+        if a == b and (path in old) == (path in new):
+            continue
+        name, where = path[-1] if path else "", "/".join(path)
+        line = f"{where}: {json.dumps(a)} -> {json.dumps(b)}"
+        if path not in old:
+            line = f"{where}: added {json.dumps(b)}"
+        elif path not in new:
+            line = f"{where}: removed (was {json.dumps(a)})"
+        numbers = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (a, b))
+        if numbers and _ERROR_FIELD.search(name):
+            (errors.append(line) if b > a else ignored.add(name))
+        elif name in exclude or _VOLATILE.search(name):
+            ignored.add(name)
+        else:
+            changes.append(line)
+    return {
+        "state": "changed" if changes or errors else "unchanged",
+        "changes": changes[:_STATE_MAX_CHANGES],
+        "changes_total": len(changes),
+        "error_counters_up": errors[:_STATE_MAX_CHANGES],
+        "ignored_fields": sorted(ignored),
+    }
+
+
+def _learn_state(device_name: str, features: List[str]) -> Dict[str, Any]:
+    """Learn several features over one connection. A failed feature does not stop the rest."""
+    device, results = None, {}
+    try:
+        device = _get_device(device_name)
+        for feature in features:
+            try:
+                ops = device.learn(feature)
+                info = _ops_state(ops)
+                exclude = [x for x in getattr(ops, "exclude", None) or [] if isinstance(x, str)]
+                results[feature] = {"info": info, "exclude": exclude}
+            except Exception as exc:
+                results[feature] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
+                if not device.is_connected():
+                    break
+        for feature in features:
+            results.setdefault(feature, {"error": "not run: the connection was lost"})
+        return results
+    finally:
+        _disconnect_device(device)
+
+
+def _state_path(device_name: str, name: str) -> Path:
+    if not _STATE_NAME.fullmatch(name or "") or not _STATE_NAME.fullmatch(device_name or ""):
+        raise ValueError("Names may use letters, digits, '.', '_' and '-', up to 64 characters.")
+    return _STATE_DIR / f"{device_name}@{name}.json"
+
+
+def _state_save(device_name: str, name: str, features: List[str]) -> Dict[str, Any]:
+    path = _state_path(device_name, name)
+    if path.exists():
+        raise ValueError(f"Snapshot '{name}' already exists. Choose a new name.")
+    learned = _learn_state(device_name, features)
+    states = {
+        f: "failed" if "error" in r else "saved" if r["info"] else "empty"
+        for f, r in learned.items()
+    }
+    result = {"device": device_name, "name": name, "features": states}
+    failed = {f: r["error"] for f, r in learned.items() if "error" in r}
+    if len(failed) == len(learned):
+        return {**result, "status": "error", "error": "Nothing was learned.", "failed": failed}
+    _STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    taken = time.time()
+    data = json.dumps({"device": device_name, "taken": taken, "learned": learned})
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
+        handle.write(data)
+    status = "partial" if failed else "completed"
+    return {**result, "status": status, "taken": taken, **({"failed": failed} if failed else {})}
+
+
+def _state_check(device_name: str, name: str) -> Dict[str, Any]:
+    path = _state_path(device_name, name)
+    if not path.exists():
+        raise ValueError(f"No snapshot '{name}' for {device_name}.")
+    saved = json.loads(path.read_text())
+    before = saved["learned"]
+    after = _learn_state(device_name, list(before))
+    results = {}
+    for feature, old in before.items():
+        new = after[feature]
+        if "error" in old or "error" in new:
+            side = "before" if "error" in old else "after"
+            reason = old.get("error") or new.get("error")
+            results[feature] = {"state": "unknown", "failed": side, "error": reason}
+        elif not old["info"] and not new["info"]:
+            results[feature] = {"state": "empty"}
+        else:
+            results[feature] = _state_compare(old["info"], new["info"], new["exclude"])
+    states = {r["state"] for r in results.values()}
+    overall = "changed" if "changed" in states else "unchanged"
+    if "unknown" in states:
+        overall = "incomplete" if overall == "unchanged" else "changed_and_incomplete"
+    elif states == {"empty"}:
+        overall = "no_data"
+    return {
+        "status": "completed",
+        "device": device_name,
+        "name": name,
+        "seconds_since_snapshot": round(time.time() - saved["taken"]),
+        "overall": overall,
+        "results": results,
+    }
+
+
+@_tool(annotations=_RO_REMOTE)
+async def pyats_state_snapshot(device_name: str, name: str, features: List[str]) -> str:
+    """
+    Save a device's learned state before a change, to compare with pyats_state_compare.
+
+    WHEN TO USE:
+      Before a change or a maintenance window. The snapshot is a file, so the
+      comparison can run later and from another process. Reads only.
+
+    Args:
+        device_name: Exact device name.
+        name:        A new name, such as "CHG123". An existing one is refused.
+        features:    1 to 8 Genie features, such as "interface", "vlan", "stp",
+                     "routing", "ospf", "bgp", "lldp", "arp", "platform". Each
+                     takes several seconds.
+
+    Returns:
+        { "status": "completed|partial|error",
+          "features": {"vlan": "saved|empty|failed"}, "failed": {...} }
+        "empty" usually means that the feature is not configured.
+    """
+    tool = "pyats_state_snapshot"
+    features = list(dict.fromkeys(features or []))
+    if not 1 <= len(features) <= 8 or not all(_STATE_FEATURE.fullmatch(f) for f in features):
+        return json.dumps(_err(tool, device_name, None, "Give 1 to 8 Genie feature names."))
+    return await _state_tool(tool, _state_save, device_name, name, features)
+
+
+@_tool(annotations=_RO_REMOTE)
+async def pyats_state_compare(device_name: str, name: str) -> str:
+    """
+    Learn the same features again and compare them with a saved snapshot.
+
+    Args:
+        device_name: Exact device name.
+        name:        The name used with pyats_state_snapshot.
+
+    Returns:
+        { "status": "completed", "overall":
+            "unchanged|changed|incomplete|changed_and_incomplete|no_data",
+          "results": {"vlan": {"state": "changed", "changes": ["path: a -> b"],
+                               "error_counters_up": [...], "ignored_fields": [...]}} }
+        Traffic counters and timers are ignored, and their names are listed.
+        Error counters that rose are always reported. "unknown" means that a
+        feature could not be read, not that it is unchanged.
+    """
+    return await _state_tool("pyats_state_compare", _state_check, device_name, name)
+
+
+async def _state_tool(tool: str, action, device_name: str, *args) -> str:
+    try:
+        result = await _run_in_executor(action, device_name, *args)
+    except Exception as exc:
+        logger.error("%s failed: %s", tool, exc, exc_info=True)
+        return json.dumps(_err(tool, device_name, None, str(exc)), indent=2)
+    _log_op(tool, device_name, str(args[0]), result["status"], result.get("error"))
+    return json.dumps(result, indent=2)
+
+
+# ===========================================================================
 # NETCONF TOOLS
 #
 # Changes go through the candidate datastore and a confirmed commit with a
