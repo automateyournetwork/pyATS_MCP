@@ -438,7 +438,7 @@ The agent chains these itself — you describe the outcome, it picks the tools.
 | `pyats_state_snapshot` | Save learned features before a change. The snapshot is a private file in `PYATS_MCP_STATE_DIR` (default `~/.pyats-mcp/state`), so it survives a restart |
 | `pyats_state_compare` | Learn the same features again and list what changed. Ignores traffic counters and timers, and always reports rising error counters and failed reads |
 | `pyats_cable_diagnostics` | Read or run a copper cable test (TDR) on one IOS or IOS XE switch port. See [Cable tests](#cable-tests) |
-| `pyats_diagnostic_bundle` | Run a fixed set of read-only IOS XE commands over one connection: `interface`, `layer2`, `hardware`, `platform_health`, `stack`, `licensing`, `eem`, `capacity` or `access_security` |
+| `pyats_diagnostic_bundle` | Run a fixed set of read-only IOS XE commands over one connection: `interface`, `layer2`, `hardware`, `platform_health`, `stack`, `licensing`, `eem`, `forwarding`, `upgrade`, `capacity` or `access_security` |
 
 **Testing & automation**
 

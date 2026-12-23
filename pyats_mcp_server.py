@@ -5086,6 +5086,25 @@ _BUNDLES: Dict[str, List[str]] = {
         "show event manager policy pending",
         "show event manager environment all",
     ],
+    "forwarding": [
+        "show platform hardware fed switch active fwd-asic resource tcam utilization",
+        "show platform hardware fed switch active fwd-asic resource utilization",
+        "show platform software fed switch active ip route summary",
+        "show platform software object-manager switch active f0 statistics",
+        "show platform hardware fed switch active fwd-asic drops exceptions",
+        "show platform software fed switch active punt cpuq rates",
+        "show platform hardware fed switch active qos queue stats internal cpu policer",
+    ],
+    "upgrade": [
+        "show version",
+        "show boot",
+        "show install summary",
+        "show install rollback",
+        "show file systems",
+        "show platform",
+        "show redundancy states",
+        "show issu state detail",
+    ],
     "capacity": [
         "show processes cpu sorted",
         "show processes memory sorted",
@@ -5175,6 +5194,11 @@ async def pyats_diagnostic_bundle(
                        compare the deadline with the device clock
       eem              Embedded Event Manager policies, run history,
                        statistics, running and queued jobs, and variables
+      forwarding       Catalyst 9000 ASIC tables, routes installed in hardware,
+                       pending or failed objects, ASIC drops and CPU queues.
+                       Reads the active switch only
+      upgrade          software, boot settings, uncommitted install state,
+                       free space, members and ISSU support before an upgrade
       capacity         CPU, memory, platform resources, TCAM
       access_security  802.1X/MAB sessions, device tracking, MACsec
 
