@@ -18,7 +18,7 @@ Point an agent at it and it can look up a device, run and parse a show command, 
 ## At a glance
 
 - **Transport** — Streamable HTTP (`mcp>=2.3.0`), stateful or stateless, chosen with one environment variable. STDIO is gone.
-- **34 tools** across discovery, show commands, configuration, Genie learn/diff, Genie Clean, declarative testing (Blitz, Robot Framework, AEtest), generic REST/RESTCONF, and Cisco XPresso.
+- **37 tools** across discovery, show commands, cable tests, configuration, Genie learn/diff, Genie Clean, declarative testing (Blitz, Robot Framework, AEtest), generic REST/RESTCONF, and Cisco XPresso.
 - **Two ways to fan out** a command across many devices — a shared thread pool for everyday use, or one OS process per device (`pyats.async_.pcall`) when you want real isolation at scale.
 - **Guardrails, not honor systems** — dangerous commands are blocked before they reach a device, Genie Clean can never run a stage that reboots or reimages one, and destructive actions require an exact confirmation phrase.
 - **Nothing hard-coded** — every credential and device detail lives in `.env`, pulled into `testbed.yaml` at runtime via `%ENV{}` substitution.
@@ -394,7 +394,7 @@ The agent chains these itself — you describe the outcome, it picks the tools.
 
 ## Available Tools
 
-34 tools, grouped by what they do.
+37 tools, grouped by what they do.
 
 **Discovery**
 
@@ -402,6 +402,7 @@ The agent chains these itself — you describe the outcome, it picks the tools.
 |------|-------------|
 | `pyats_list_devices` | List all devices in the testbed |
 | `pyats_search_devices` | Fuzzy-search devices by name or alias |
+| `pyats_search_parsers` | Search the installed Genie library for commands that return structured JSON, with optional schemas |
 
 **Show commands**
 
@@ -434,6 +435,8 @@ The agent chains these itself — you describe the outcome, it picks the tools.
 | `pyats_find_interface_by_ip` | Find which interface owns a given IP address |
 | `pyats_learn_feature` | Genie `device.learn()` for a whole feature (interface, ospf, bgp, …), optionally saved as a named snapshot |
 | `pyats_diff_learned_snapshots` | Diff two snapshots saved by `pyats_learn_feature` |
+| `pyats_cable_diagnostics` | Read or run a copper cable test (TDR) on one IOS or IOS XE switch port. See [Cable tests](#cable-tests) |
+| `pyats_diagnostic_bundle` | Run a fixed set of read-only IOS XE commands over one connection: `interface`, `layer2`, `hardware`, `capacity` or `access_security` |
 
 **Testing & automation**
 
@@ -467,6 +470,25 @@ The agent chains these itself — you describe the outcome, it picks the tools.
 | Tool | Description |
 |------|-------------|
 | `pyats_get_operation_log` | Retrieve the in-memory operation log |
+
+---
+
+## Cable tests
+
+`pyats_cable_diagnostics` returns each wire pair's status and length, plus a verdict: `normal`, `open_at_port`, `fault` or `incomplete`.
+
+```json
+{"device_name": "sw1", "interface": "Gi1/0/37", "run_test": true}
+```
+
+- By default the tool only reads the last stored result. `run_test=true` starts a new test.
+- **A test can drop the link.** Unless the port is `notconnect`, the tool refuses until the caller sends `allow_link_disruption=true`. Get approval for that exact port first.
+- The switch reports `Not Completed` until every pair is measured, so the tool polls. This took about 13 seconds on a Catalyst 9300.
+- `open_at_port` means every pair is open at about 0 m, which usually means no cable is plugged in.
+- If a call ends as `incomplete` or `outcome_unknown`, read the result with `run_test=false` before starting another test.
+- When collection limits are enabled, this tool is refused. Read a stored result with `pyats_run_show_command` instead.
+
+Parsing needs the pinned pyATS 26.9. Genie 25.2 cannot parse Catalyst 9300 TDR output correctly.
 
 ---
 
@@ -555,7 +577,7 @@ Generate a private token with `python -c "import secrets; print(secrets.token_ur
 ├── pyats_mcp_server.py      # MCP server
 ├── pyats_tasks.py           # MCP Tasks extension
 ├── pyats_testbed_builder.py # Dynamic testbed sources, mapping and registry
-├── test_pyats_mcp_server.py # Unit tests (119 tests)
+├── test_pyats_*.py          # Unit tests
 ├── benchmark/               # Pre/post, stateful/stateless transport benchmark
 ├── Dockerfile               # Container definition
 ├── requirements.txt         # Pinned runtime dependencies
@@ -618,7 +640,7 @@ Aliases, anchors, topology references, extensions and unsupported inventory shap
 
 ### Limited read profile
 
-A deadline, worker limit, device or CLI budget, shared ledger or positive connection TTL selects the read profile. It accepts single and multi show, health, neighbor, interface, ping, logging, inline running configuration, inventory inspection, operation history and snapshot comparison. Use `pyats_run_show_command_multi` for bounded fan-out. Mutations, private changes, forked pCalls, external jobs, arbitrary shell, dynamic activation and opaque learners need their own separately authorized environment. These limits supplement existing permissions and SSH verification. Specify canonical device names.
+A deadline, worker limit, device or CLI budget, shared ledger or positive connection TTL selects the read profile. It accepts single and multi show, diagnostic bundles, parser search, health, neighbor, interface, ping, logging, inline running configuration, inventory inspection, operation history and snapshot comparison. Use `pyats_run_show_command_multi` for bounded fan-out. Mutations, private changes, forked pCalls, external jobs, arbitrary shell, dynamic activation and opaque learners need their own separately authorized environment. These limits supplement existing permissions and SSH verification. Specify canonical device names.
 
 A budget reserves the entire minimum batch before connecting, charges actual CLI attempts at dispatch and releases unused command capacity. Distinct resource attempts count even on connection failure. Implicit parser commands and alternate commands must obtain capacity before dispatch. A refused extra command can return partial evidence with an error. Check individual device results for mixed batches. Default setup commands are disabled and explicit enable attempts are counted separately under `budget.init_cli`. Avoid connection plugins that send independent CLI outside this execution boundary.
 
