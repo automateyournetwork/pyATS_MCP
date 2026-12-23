@@ -348,7 +348,7 @@ def test_search_uses_device_os():
 
 def test_annotations():
     tools = {tool.name: tool.annotations for tool in asyncio.run(srv.mcp.list_tools())}
-    assert len(tools) == 42
+    assert len(tools) == 43
     assert tools["pyats_cable_diagnostics"].read_only_hint is False
     assert tools["pyats_cable_diagnostics"].destructive_hint is True
     assert tools["pyats_diagnostic_bundle"].read_only_hint is True
