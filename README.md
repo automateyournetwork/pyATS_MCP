@@ -18,7 +18,7 @@ Point an agent at it and it can look up a device, run and parse a show command, 
 ## At a glance
 
 - **Transport** — Streamable HTTP (`mcp>=2.3.0`), stateful or stateless, chosen with one environment variable. STDIO is gone.
-- **43 tools** across discovery, show commands, cable tests, configuration, NETCONF, Genie learn/diff, Genie Clean, declarative testing (Blitz, Robot Framework, AEtest), generic REST/RESTCONF, and Cisco XPresso.
+- **44 tools** across discovery, show commands, cable tests, configuration, NETCONF, Genie learn/diff, Genie Clean, declarative testing (Blitz, Robot Framework, AEtest), generic REST/RESTCONF, and Cisco XPresso.
 - **Two ways to fan out** a command across many devices — a shared thread pool for everyday use, or one OS process per device (`pyats.async_.pcall`) when you want real isolation at scale.
 - **Guardrails, not honor systems** — dangerous commands are blocked before they reach a device, Genie Clean can never run a stage that reboots or reimages one, and destructive actions require an exact confirmation phrase.
 - **Nothing hard-coded** — every credential and device detail lives in `.env`, pulled into `testbed.yaml` at runtime via `%ENV{}` substitution.
@@ -394,7 +394,7 @@ The agent chains these itself — you describe the outcome, it picks the tools.
 
 ## Available Tools
 
-43 tools, grouped by what they do.
+44 tools, grouped by what they do.
 
 **Discovery**
 
@@ -438,6 +438,7 @@ The agent chains these itself — you describe the outcome, it picks the tools.
 | `pyats_state_snapshot` | Save learned features before a change. The snapshot is a private file in `PYATS_MCP_STATE_DIR` (default `~/.pyats-mcp/state`), so it survives a restart |
 | `pyats_state_compare` | Learn the same features again and list what changed. Ignores traffic counters and timers, and always reports rising error counters and failed reads |
 | `pyats_packet_capture` | Take a small, limited capture on one IOS XE port or its control plane, and save it as a private pcap in `PYATS_MCP_PCAP_DIR` (default `~/.pyats-mcp/pcap`). Uses no file server or device flash |
+| `pyats_guestshell_run` | Run one short, approved Python 3 script in Guest Shell on IOS XE, with a time limit. Returns output, errors and exit status, and removes the script afterwards. Never enables IOx or Guest Shell. A script can change the device, so treat it like a configuration change |
 | `pyats_cable_diagnostics` | Read or run a copper cable test (TDR) on one IOS or IOS XE switch port. See [Cable tests](#cable-tests) |
 | `pyats_diagnostic_bundle` | Run a fixed set of read-only IOS XE commands over one connection: `interface`, `layer2`, `hardware`, `platform_health`, `stack`, `licensing`, `eem`, `forwarding`, `upgrade`, `capacity` or `access_security` |
 

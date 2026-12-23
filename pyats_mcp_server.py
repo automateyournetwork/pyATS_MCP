@@ -23,7 +23,9 @@ Design principles
 from __future__ import annotations
 
 import asyncio
+import base64
 import difflib
+import hashlib
 import inspect
 import ipaddress
 import json
@@ -3539,6 +3541,155 @@ _CAPTURE = ToolAnnotations(
 _CHANGE_REMOTE = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True
 )
+
+
+# ===========================================================================
+# GUEST SHELL (a small Linux container on IOS XE)
+#
+# `guestshell run` drops quoted words and has a short line limit. A script is
+# therefore sent as base64 through one shell session, and read back the same way.
+# ===========================================================================
+_GUEST_MAX_SCRIPT = 16_384
+_GUEST_MAX_OUTPUT = 16_384
+_GUEST_CHUNK = 900
+# Unlike _config_guardrails, this must allow Python's str.format().
+_GUEST_REFUSED = re.compile(r"\b(reload|erase|delete\s+\S|format\s+\w+:)", re.I)
+
+
+def _guest_section(text: str, name: str) -> str:
+    """Decode the base64 lines between two marker lines."""
+    found = re.search(rf"^{name}\s*$(.*?)^{name}-END\s*$", text, re.M | re.S)
+    if not found:
+        raise ValueError("The script ran, but its output could not be read back.")
+    data = base64.b64decode(re.sub(r"\s", "", found[1]), validate=True)
+    return data.decode("utf-8", "replace")
+
+
+def _execute_guest_script(device_name: str, script: str, seconds: int) -> Dict[str, Any]:
+    base: Dict[str, Any] = {"device": device_name}
+    device, folder, started, ended, removed = None, None, False, False, False
+    try:
+        device = _get_device(device_name)
+        if getattr(device, "os", None) != "iosxe":
+            return {**base, "status": "error", "error": "Guest Shell needs IOS XE."}
+        _enable(device)
+        apps = clean_output(str(_read_cli(device, "show app-hosting list")))
+        if not re.search(r"^guestshell\s+RUNNING\s*$", apps, re.M):
+            return {
+                **base,
+                "status": "not_running",
+                "apps": apps[:1000],
+                "note": "Guest Shell is not running. Enabling it is a separate, approved change.",
+            }
+        # Without enable_guestshell=False, Unicon would configure IOx by itself.
+        with device.guestshell(enable_guestshell=False, timeout=30) as shell:
+
+            def run(command: str, timeout: int = 30) -> str:
+                return clean_output(str(shell.execute(command, timeout=timeout)))
+
+            made = re.search(
+                r"^(/tmp/pyats-mcp\.\w{6})\s*$", run("mktemp -d /tmp/pyats-mcp.XXXXXX"), re.M
+            )
+            if not made:
+                raise ValueError("Guest Shell could not create a temporary directory.")
+            folder = made[1]
+            try:
+                data = script.encode()
+                text = base64.b64encode(data).decode()
+                for i in range(0, len(text), _GUEST_CHUNK):
+                    run(f"echo {text[i:i + _GUEST_CHUNK]} >> {folder}/b64")
+                run(f"base64 -d {folder}/b64 > {folder}/script.py")
+                digest = hashlib.sha256(data).hexdigest()
+                if not re.search(rf"^{digest}\b", run(f"sha256sum {folder}/script.py"), re.M):
+                    raise ValueError("The script arrived damaged and was not run.")
+                started = True
+                reply = run(
+                    # Python 3.6 in Guest Shell would otherwise fail on any non-ASCII output.
+                    f"PYTHONIOENCODING=utf-8 timeout -k 2 {seconds} python3 {folder}/script.py"
+                    f" > {folder}/out 2> {folder}/err < /dev/null; echo exit=$?",
+                    seconds + 20,
+                )
+                code = re.search(r"^exit=(\d+)\s*$", reply, re.M)
+                if not code:
+                    raise ValueError("The script was started, but its exit status is unknown.")
+                ended, status = True, int(code[1])
+                result = {**base, "exit_status": status}
+                # 124: stopped by `timeout`. 137: it ignored that and was killed.
+                result["status"] = "stopped" if status in (124, 137) else "completed"
+                for key in ("out", "err"):
+                    name = f"MCP-{key.upper()}"
+                    body = _guest_section(
+                        run(
+                            f"echo {name}; head -c {_GUEST_MAX_OUTPUT + 1} {folder}/{key}"
+                            f" | base64 -w 76; echo {name}-END"
+                        ),
+                        name,
+                    )
+                    label = "output" if key == "out" else "errors"
+                    result[label] = body[:_GUEST_MAX_OUTPUT]
+                    if len(body.encode()) > _GUEST_MAX_OUTPUT:
+                        result[f"{label}_cut"] = True
+                return result
+            finally:
+                try:
+                    check = run(f"rm -rf {folder}; test -e {folder} || echo removed")
+                    removed = bool(re.search(r"^removed\s*$", check, re.M))
+                except Exception:
+                    logger.warning("Directory %s may be left on %s", folder, device_name)
+    except Exception as exc:
+        result = {**base, "status": "error", "error": f"{type(exc).__name__}: {exc}"[:300]}
+        if started and not ended:
+            result["status"] = "outcome_unknown"
+            result["note"] = "The script may have run or may still run. Check before you repeat it."
+        if folder and not removed:
+            result["left_on_device"] = folder
+        return result
+    finally:
+        _disconnect_device(device)
+
+
+@_tool(annotations=_CHANGE_REMOTE)
+async def pyats_guestshell_run(device_name: str, script: str, seconds: int = 30) -> str:
+    """
+    Run one short Python 3 script in Guest Shell on an IOS XE device.
+
+    WHEN TO USE:
+      The work must happen on the device itself, for example a check that polls
+      faster than a remote session can. For one show command, use
+      pyats_run_show_command.
+
+    SAFETY:
+      A script can change the device: Guest Shell's `cli` module has full
+      configuration rights. Show the exact script and get approval first.
+      Scripts that mention reload, erase, 'delete ...' or 'format flash:' are
+      refused, but that check is NOT a sandbox. This tool never enables IOx or Guest Shell and
+      never stops another app.
+
+    Args:
+        device_name: Exact device name.
+        script:      Python source, at most 16 KB. No input is available. Guest
+                     Shell may have an old Python, such as 3.6.
+        seconds:     Time limit, 1 to 120. A longer script is stopped.
+
+    Returns:
+        { "status": "completed", "exit_status": 0, "output": "...", "errors": "" }
+        status: completed (also for a non-zero exit_status), stopped (time
+        limit), not_running, outcome_unknown or error.
+    """
+    tool = "pyats_guestshell_run"
+    refusal = None
+    if not script.strip() or len(script.encode()) > _GUEST_MAX_SCRIPT:
+        refusal = "The script must be 1 byte to 16 KB."
+    elif not 1 <= seconds <= 120:
+        refusal = "seconds must be 1 to 120."
+    elif found := _GUEST_REFUSED.search(script):
+        refusal = f"The script mentions '{found[0].strip()}', which this tool refuses."
+    if refusal:
+        return json.dumps(_err(tool, device_name, None, refusal), indent=2)
+    result = await _run_in_executor(_execute_guest_script, device_name, script, seconds)
+    digest = hashlib.sha256(script.encode()).hexdigest()[:12]
+    _log_op(tool, device_name, f"script sha256 {digest}", result["status"], result.get("error"))
+    return json.dumps(result, indent=2)
 
 
 # ===========================================================================
