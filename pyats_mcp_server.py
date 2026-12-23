@@ -55,6 +55,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pyats.async_ import pcall
 from pyats.topology import loader
+from unicon.eal.dialogs import Dialog
 
 import pyats_testbed_builder as tbb
 from pyats_tasks import Collection, CollectionRefused, PyatsTasks, active_read
@@ -154,6 +155,8 @@ _OP_LOG_MAX: int = _parse_int_env("PYATS_MCP_OP_LOG_MAX", 500)
 
 # Pre-configure snapshots for rollback  { device_name -> running-config string }
 _config_snapshots: Dict[str, str] = {}
+# Devices whose snapshot is also saved on the device, for 'configure replace'.
+_rollback_files: Dict[str, str] = {}
 
 # Genie "learn" snapshots for diffing  { "device:feature:label" -> learned dict }
 _learn_snapshots: Dict[str, Dict[str, Any]] = {}
@@ -693,6 +696,76 @@ def _execute_get_running_config_str(device_name: str) -> str:
         _disconnect_device(device)
 
 
+_ROLLBACK_FILE = "flash:pyats-mcp-rollback.cfg"
+_REPLACE_OS = {"ios", "iosxe"}
+
+
+def _config_lines(config: str) -> List[str]:
+    """Return config lines without comments, blanks and 'show running-config' headers."""
+    header = re.compile(r"^(!|Building configuration|Current configuration|ntp clock-period)")
+    return [s for s in map(str.rstrip, config.splitlines()) if s and not header.match(s.strip())]
+
+
+def _config_changes(before: str, after: str) -> List[str]:
+    """Return the changed lines between two running-configs, marked '+' or '-'."""
+    diff = difflib.unified_diff(_config_lines(before), _config_lines(after), lineterm="", n=0)
+    return [line for line in list(diff)[2:] if line[0] in "+-"]
+
+
+def _execute_save_rollback_point(device_name: str) -> Optional[str]:
+    """
+    Copy the running-config to a file on an IOS or IOS XE device.
+
+    Returns the file name, or None on other platforms. Raises if the copy fails.
+    """
+    device = None
+    try:
+        device = _get_device(device_name)
+        if device.os not in _REPLACE_OS:
+            return None
+        _enable(device)
+        answer = Dialog(
+            [
+                [r"Destination filename.*\?\s*$", "sendline()", None, True, False],
+                [r"[Oo]ver\s?write.*\[confirm\]\s*$", "sendline()", None, True, False],
+            ]
+        )
+        output = device.execute(f"copy running-config {_ROLLBACK_FILE}", reply=answer, timeout=120)
+        if not re.search(r"\d+ bytes copied", output):
+            raise RuntimeError(f"Unexpected copy result: {clean_output(output)[-200:]}")
+        return _ROLLBACK_FILE
+    finally:
+        _disconnect_device(device)
+
+
+def _execute_replace_config(device_name: str, filename: str, snapshot: str) -> Dict[str, Any]:
+    """Restore *filename* with 'configure replace' and compare the result with *snapshot*."""
+    device = None
+    try:
+        device = _get_device(device_name)
+        _enable(device)
+        output = clean_output(device.execute(f"configure replace {filename} force", timeout=300))
+        remaining = _config_changes(snapshot, clean_output(device.execute("show running-config")))
+        result = {"device": device_name, "method": "configure replace", "output": output}
+        if remaining:
+            return {
+                **result,
+                "status": "error",
+                "error": "The rollback ran, but the running-config still differs.",
+                "remaining_diff": remaining,
+            }
+        try:
+            device.execute(f"delete /force {filename}")
+        except Exception as exc:
+            result["warning"] = f"Could not delete {filename}: {exc}"
+        return {**result, "status": "success", "verified": True}
+    except Exception as exc:
+        logger.error("_execute_replace_config failed on %s: %s", device_name, exc, exc_info=True)
+        return {"status": "error", "device": device_name, "error": str(exc)}
+    finally:
+        _disconnect_device(device)
+
+
 def _execute_health(device_name: str) -> Dict[str, Any]:
     """
     Collect a structured health snapshot from *device_name*.
@@ -974,8 +1047,22 @@ async def _apply_config_with_diff(
         )
 
     if save_snapshot:
+        try:
+            filename = await _run_in_executor(_execute_save_rollback_point, device_name)
+        except Exception as exc:
+            return _err(
+                "pyats_configure_with_diff",
+                device_name,
+                None,
+                f"Could not save a rollback point, so nothing was changed: {exc}",
+                "Check free space on flash:, or pass save_rollback_snapshot=false "
+                "to go ahead without a rollback point.",
+            )
         with _STATE_LOCK:
             _config_snapshots[device_name] = before
+            _rollback_files.pop(device_name, None)
+            if filename:
+                _rollback_files[device_name] = filename
 
     result = await apply_device_configuration_async(device_name, config_commands)
     if result.get("status") == "error":
@@ -2199,7 +2286,9 @@ async def pyats_configure_with_diff(
 
     HOW IT WORKS:
       1. Captures running-config BEFORE the change.
-         (Saves as rollback snapshot when save_rollback_snapshot=True.)
+         (Saves as rollback snapshot when save_rollback_snapshot=True.
+         On IOS and IOS XE this also writes flash:pyats-mcp-rollback.cfg,
+         replacing the previous one. If that fails, nothing is changed.)
       2. Applies the config.
       3. Captures running-config AFTER the change.
       4. Returns a unified diff ('+' = added, '-' = removed).
@@ -2240,6 +2329,14 @@ async def pyats_rollback_config(device_name: str) -> str:
       Call immediately when pyats_configure_with_diff produced unexpected
       changes or when a subsequent show command reveals a problem.
 
+    HOW IT WORKS:
+      IOS and IOS XE: runs 'configure replace' with the saved file, which also
+      removes added lines, then compares the running-config with the snapshot.
+      "success" means they match. If not, "remaining_diff" lists what differs.
+      This undoes EVERY change since the snapshot, including other people's.
+      Other platforms: re-applies the old lines only. Lines that were added
+      stay, and "verified" is false. Check them yourself.
+
     PRECONDITION:
       A snapshot must exist for the device.  It is created automatically
       when pyats_configure_with_diff is called with save_rollback_snapshot=True
@@ -2257,6 +2354,7 @@ async def pyats_rollback_config(device_name: str) -> str:
     """
     with _STATE_LOCK:
         snapshot = _config_snapshots.get(device_name)
+        filename = _rollback_files.get(device_name)
 
     if snapshot is None:
         return json.dumps(
@@ -2270,14 +2368,23 @@ async def pyats_rollback_config(device_name: str) -> str:
             ),
             indent=2,
         )
-    # Strip comment lines before re-applying
-    lines = [
-        line for line in snapshot.splitlines() if line.strip() and not line.strip().startswith("!")
-    ]
+    lines = _config_lines(snapshot)
 
     try:
-        result = await apply_device_configuration_async(device_name, lines)
-        result["message"] = "Rollback applied successfully."
+        if filename:
+            result = await _run_in_executor(
+                _execute_replace_config, device_name, filename, snapshot
+            )
+            if result["status"] == "success":
+                result["message"] = "Rollback applied and verified."
+                with _STATE_LOCK:
+                    _config_snapshots.pop(device_name, None)
+                    _rollback_files.pop(device_name, None)
+        else:
+            result = await apply_device_configuration_async(device_name, lines)
+            result["verified"] = False
+            if result.get("status") == "success":
+                result["message"] = "Old lines re-applied. Lines added since then may remain."
         result["snapshot_lines"] = len(lines)
         _log_op(
             "pyats_rollback_config",
@@ -3440,6 +3547,7 @@ def _set_active_testbed(name: Optional[str]) -> None:
             stale = list(_conn_cache.values())
             _conn_cache.clear()
             _config_snapshots.clear()
+            _rollback_files.clear()
             _learn_snapshots.clear()
     for entry in stale:
         dev = entry.get("device")
