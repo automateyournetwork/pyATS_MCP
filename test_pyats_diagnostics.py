@@ -269,6 +269,19 @@ def test_bundle_states_are_distinct():
     assert out["status"] == "partial" and device.up is False
 
 
+def test_stack_bundle_keeps_down_ports_visible():
+    # Genie 26.9 raises "empty" for a port summary whose ports are all down.
+    row = "1/1        DOWN         NONE/NONE         No cable       No        No"
+    detail = {"switch": {"stack": {"1": {"ports": {"1": {"stack_port_status": "down"}}}}}}
+    replies = {command: [{"ok": 1}] for command in srv._BUNDLES["stack"]}
+    replies["show switch detail"] = [detail]
+    replies["show switch stack-ports summary"] = [row]
+    out = bundle(Device(replies=replies), srv._BUNDLES["stack"])
+    summary = out["results"]["show switch stack-ports summary"]
+    assert summary["state"] == "no_data" and "DOWN" in summary["output"]
+    assert out["results"]["show switch detail"]["output"] == detail
+
+
 def test_bundle_stops_when_connection_is_lost():
     device = Device(replies={"a": [ConnectionError()], "b": [{"x": 1}]})
     device.is_connected = lambda: False

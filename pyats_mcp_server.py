@@ -4374,6 +4374,15 @@ _BUNDLES: Dict[str, List[str]] = {
         "show logging onboard switch active uptime",
         "show logging onboard switch active temperature",
     ],
+    "stack": [
+        "show switch detail",
+        "show switch stack-ports summary",
+        "show switch stack-ring speed",
+        "show redundancy states",
+        "show stack-power budgeting",
+        "show stack-power detail",
+        "show stackwise-virtual",
+    ],
     "capacity": [
         "show processes cpu sorted",
         "show processes memory sorted",
@@ -4454,6 +4463,10 @@ async def pyats_diagnostic_bundle(
       platform_health  power, fans, sensors, CPU and memory, reset and
                        temperature history (Catalyst switches). Compare the
                        power sources: a parser can omit a supply with no input
+      stack            members, stack ports, ring, redundancy, StackPower and
+                       StackWise Virtual. Take port state from 'show switch
+                       detail': the port summary can parse as no_data when
+                       ports are down
       capacity         CPU, memory, platform resources, TCAM
       access_security  802.1X/MAB sessions, device tracking, MACsec
 
