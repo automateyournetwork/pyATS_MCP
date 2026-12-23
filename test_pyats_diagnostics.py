@@ -374,7 +374,13 @@ print(json.dumps({
 
 
 def test_real_genie_parsers():
-    env = {**os.environ, "PYATS_MCP_DYNAMIC_ONLY": "1", "PYATS_TESTBED_PATH": ""}
+    env = {
+        **os.environ,
+        "PYATS_MCP_DYNAMIC_ONLY": "1",
+        "PYATS_TESTBED_PATH": "",
+        "PYATS_MCP_HTTP_HOST": "127.0.0.1",
+        "PYATS_MCP_HTTP_TOKEN": "",
+    }
     done = subprocess.run(
         [sys.executable, "-c", GENIE_CHECK],
         cwd=Path(__file__).parent,

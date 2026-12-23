@@ -488,7 +488,7 @@ The agent chains these itself — you describe the outcome, it picks the tools.
 - If a call ends as `incomplete` or `outcome_unknown`, read the result with `run_test=false` before starting another test.
 - When collection limits are enabled, this tool is refused. Read a stored result with `pyats_run_show_command` instead.
 
-Parsing needs the pinned pyATS 26.11. Genie 25.2 cannot parse Catalyst 9300 TDR output correctly.
+Parsing needs the pinned pyATS 26.9. Genie 25.2 cannot parse Catalyst 9300 TDR output correctly.
 
 ---
 
