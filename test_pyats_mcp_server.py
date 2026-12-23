@@ -1351,6 +1351,25 @@ class TestPyatsRestRequest(unittest.TestCase):
             result = _json(_run(srv.pyats_rest_request("r1", "TRACE", "/restconf/data/x")))
         assert result["status"] == "error"
 
+    def test_json_body_survives_the_mcp_layer(self):
+        # The SDK decodes a JSON string before the tool sees it.
+        body = {"ns:leaf": [{"name": "1/0/37", "description": "x"}]}
+        for payload in (json.dumps(body), body):
+            with patch.object(srv, "_execute_rest_request", return_value={"status": "ok"}) as run:
+                arguments = {
+                    "device_name": "r1",
+                    "method": "PATCH",
+                    "api_url": "/restconf/data/x",
+                    "payload": payload,
+                }
+                _run(srv.mcp.call_tool("pyats_rest_request", arguments))
+            assert json.loads(run.call_args.args[3]) == body
+
+    def test_xml_body_is_unchanged(self):
+        with patch.object(srv, "_execute_rest_request", return_value={"status": "ok"}) as run:
+            _run(srv.pyats_rest_request("r1", "PUT", "/restconf/data/x", payload="<a>1</a>"))
+        assert run.call_args.args[3] == "<a>1</a>"
+
     def test_get_success(self):
         dev = _mock_device("r1")
         dev.connections = {"rest": MagicMock()}
