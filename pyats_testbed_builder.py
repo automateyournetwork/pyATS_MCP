@@ -824,6 +824,13 @@ def fetch_rest(
     s = session or requests.Session()
     s.verify = verify_tls
     headers = _bearer_headers(headers_env or {})
+    if not any(h.lower() == "authorization" for h in headers):
+        # Configured NetBox/Nautobot hosts reuse the server-side token automatically.
+        for kind in ("NETBOX", "NAUTOBOT"):
+            tok = _env(f"{kind}_TOKEN")
+            if tok and host == _hostname(_env(f"{kind}_URL")):
+                headers["Authorization"] = f"Token {tok}"
+                break
     pg = pagination or {}
     ptype = pg.get("type")
     recs: List[Dict[str, Any]] = []
@@ -902,9 +909,18 @@ def fetch_catalyst_center(
 
 
 def fetch_token_api(
-    kind: str, max_records: int, session: Optional[requests.Session] = None
+    kind: str,
+    max_records: int,
+    session: Optional[requests.Session] = None,
+    query: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """NetBox / Nautobot: ``Authorization: Token <NETBOX_TOKEN>`` against /api/dcim/devices/."""
+    """
+    NetBox / Nautobot: ``Authorization: Token <NETBOX_TOKEN>`` against /api/dcim/devices/.
+
+    ``query`` is sent as server-side API filters (e.g. ``{"name": "SW1"}``,
+    ``{"site": "montreal"}``) and overrides the defaults, so a large inventory
+    can be narrowed before the max_records cap applies.
+    """
     up = kind.upper()
     base, token = _env(f"{up}_URL").rstrip("/"), _env(f"{up}_TOKEN")
     if not (base and token):
@@ -915,6 +931,7 @@ def fetch_token_api(
     params: Optional[Dict[str, Any]] = (
         {"limit": 200, "status": "active"} if kind == "netbox" else {"limit": 200, "depth": 1}
     )
+    params.update(query or {})
     recs: List[Dict[str, Any]] = []
     while url and len(recs) < max_records:
         r = s.get(

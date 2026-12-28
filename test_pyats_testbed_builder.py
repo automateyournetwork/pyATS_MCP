@@ -504,6 +504,22 @@ def test_rest_host_allowlist(monkeypatch):
     ]
 
 
+def test_rest_netbox_host_reuses_server_token(monkeypatch):
+    monkeypatch.setenv("NETBOX_URL", "https://netbox.example.com")
+    monkeypatch.setenv("NETBOX_TOKEN", "tok")
+    sess = FakeSession({"netbox.example.com": FakeResp([{"name": "a"}])})
+    tbb.fetch_rest("https://netbox.example.com/api/dcim/devices/", session=sess)
+    assert sess.calls[0][2]["headers"] == {"Authorization": "Token tok"}
+
+
+def test_token_api_query_filters_override_defaults(monkeypatch):
+    monkeypatch.setenv("NETBOX_URL", "https://netbox.example.com")
+    monkeypatch.setenv("NETBOX_TOKEN", "tok")
+    sess = FakeSession({"netbox.example.com": FakeResp({"results": [{"name": "a"}]})})
+    tbb.fetch_token_api("netbox", 10, session=sess, query={"name": "a", "status": "planned"})
+    assert sess.calls[0][2]["params"] == {"limit": 200, "status": "planned", "name": "a"}
+
+
 def test_rest_header_secrets_come_from_env_names(monkeypatch):
     monkeypatch.setenv("PYATS_MCP_TESTBED_SOURCE_HOSTS", "ipam.example.com")
     monkeypatch.setenv("IPAM_AUTH", "Token abc")

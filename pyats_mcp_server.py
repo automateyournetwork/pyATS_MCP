@@ -4547,7 +4547,7 @@ def _fetch_records(
     if source == "catalyst_center":
         return tbb.extract_records({"response": tbb.fetch_catalyst_center(max_devices)}, "response")
     if source in ("netbox", "nautobot"):
-        return tbb.extract_records({"results": tbb.fetch_token_api(source, max_devices)}, "results")
+        return tbb.extract_records({"results": tbb.fetch_token_api(source, max_devices, query=(rest or {}).get("params"))}, "results")
     if source == "inline":
         if not data:
             raise tbb.TestbedBuildError("data is required for source='inline'")
@@ -4730,6 +4730,10 @@ async def pyats_testbed_build(
                           "headers_env":{"Authorization":"ENV_VAR_NAME"},
                           "pagination":{"type":"next_url|offset|page", ...}}
                           Host must be allowed (see pyats_testbed_sources).
+      netbox/nautobot     rest={"params":{...}} is sent as server-side API filters,
+                          e.g. {"name":"SW1"} or {"site":"montreal","role":"oob"}.
+                          Use it on large inventories: the max_devices cap applies
+                          before any client-side filter.
 
     MAPPING (how a record becomes a device) — presets cover the named sources;
     for inline/file/rest set preset=<name> (e.g. "netbox") or pass mapping:
