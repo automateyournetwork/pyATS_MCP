@@ -14,6 +14,7 @@ Run with:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import sys
@@ -1327,6 +1328,41 @@ class TestPyatsCleanDevice(unittest.TestCase):
             )
         mock_exec.assert_called_once()
         assert result["status"] == "completed"
+
+
+class TestToolInputSchemas(unittest.TestCase):
+    def test_optional_strings_are_omittable_without_a_null_union(self):
+        schemas = {t.name: t.input_schema for t in _run(srv.mcp.list_tools())}
+        for name, field in (
+            ("pyats_learn_feature", "snapshot_label"),
+            ("pyats_testbed_build", "profile"),
+            ("pyats_rest_request", "content_type"),
+        ):
+            with self.subTest(tool=name, field=field):
+                schema = schemas[name]
+                prop = schema["properties"][field]
+                self.assertEqual(prop["type"], "string")
+                self.assertNotIn("anyOf", prop)
+                self.assertNotIn(field, schema.get("required", []))
+        self.assertIn("device_name", schemas["pyats_rest_request"]["required"])
+
+    def test_rest_payload_advertises_json_object_or_string(self):
+        tools = {t.name: t for t in _run(srv.mcp.list_tools())}
+        schema = tools["pyats_rest_request"].input_schema
+        self.assertNotIn("payload", schema.get("required", []))
+        choices = schema["properties"]["payload"]["anyOf"]
+        self.assertEqual({choice["type"] for choice in choices}, {"string", "object"})
+
+    def test_wire_validation_preserves_decoded_arrays_and_explicit_null(self):
+        from pydantic import TypeAdapter
+
+        wire = srv.present(srv.pyats_rest_request, "pyats_rest_request")
+        params = inspect.signature(wire).parameters
+        self.assertIsNone(TypeAdapter(params["content_type"].annotation).validate_python(None))
+        adapter = TypeAdapter(params["payload"].annotation)
+        for value in (None, "<xml/>", {"id": 1}, [1, "two", None, {"id": 3}]):
+            with self.subTest(value=value):
+                self.assertEqual(adapter.validate_python(value), value)
 
 
 class TestPyatsRestRequest(unittest.TestCase):

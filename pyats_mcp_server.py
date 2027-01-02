@@ -60,6 +60,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pyats.async_ import pcall
 from pyats.topology import loader
+from pydantic.json_schema import SkipJsonSchema
 from unicon.eal.dialogs import Dialog
 
 import pyats_testbed_builder as tbb
@@ -1302,6 +1303,19 @@ def present(fn, name, mode=_RESULT_MODE):
         raise ValueError("invalid PYATS_MCP_RESULT_MODE")
     sig = inspect.signature(fn)
     hints = typing.get_type_hints(fn, include_extras=True)
+
+    # Advertise optional strings by omission for Gemini-compatible tool schemas.
+    # Keep accepting explicit null at runtime for existing MCP clients.
+    for param in sig.parameters.values():
+        if param.default is None and hints.get(param.name) == Optional[str]:
+            hints[param.name] = Union[str, SkipJsonSchema[None]]
+
+    if name == "pyats_rest_request" and "payload" in hints:
+        # Gemini requires typed array items. Advertise arbitrary arrays as JSON
+        # strings, but keep accepting decoded arrays from existing clients.
+        hints["payload"] = Union[
+            str, Dict[str, Any], SkipJsonSchema[List[Any]], SkipJsonSchema[None]
+        ]
 
     @wraps(fn)
     async def wire(*args, **kwargs):
@@ -2688,8 +2702,8 @@ async def pyats_rest_request(
         method:       One of GET, POST, PUT, PATCH, DELETE.
         api_url:      Path portion of the URL, e.g.
                       "/restconf/data/ietf-interfaces:interfaces".
-        payload:      Body for POST/PUT/PATCH: a JSON object, or a JSON or
-                      XML string (ignored for GET/DELETE).
+        payload:      Body for POST/PUT/PATCH: a JSON object or a JSON/XML
+                      string. Encode arrays as JSON strings. Ignored for GET/DELETE.
         content_type: "json" or "xml" (defaults to the connector's default).
         headers:      Extra HTTP headers as a dict.
         timeout:      Request timeout in seconds (default 30).
